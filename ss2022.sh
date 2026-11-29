@@ -3,7 +3,7 @@
 # 项目名称: vps-bootstrap / ss2022.sh
 # 用途    : VPS 代理协议、服务端分流、Realm 端口转发的一体化管理脚本
 # 快捷命令: ss2022（proxy 仅在路径未被其它程序占用时创建）
-# 当前版本: v1.9.1
+# 当前版本: v1.9.2-dev1（DDNS-go 开发候选；稳定版本 v1.9.1）
 # Reality SNI：从 10 个可信候选有限探测，优先显示最多 5 个 TLS 合规目标；不扫描公网，不依赖 ASN。
 # Surge VLESS Reality: 支持官方 [Proxy] 文本格式（Surge iOS 6.0.0+ / Mac 6.12.0+）。
 #
@@ -724,7 +724,7 @@
 # 注意: v1.9.0 为稳定正式版；Alpine 3.21 上 Snell v5 与 Cloudflare WARP 仍受官方组件兼容性限制。
 # ==============================================================================
 # [01] 常量与路径
-SCRIPT_VERSION="v1.9.1"
+SCRIPT_VERSION="v1.9.2-dev1"
 # ----------------------------- 脚本自更新 --------------------------------------
 SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/ss2022.sh"
 SCRIPT_INSTALL_PATH="/usr/local/bin/ss2022"
