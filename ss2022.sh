@@ -848,7 +848,7 @@ HY2_SHA256_ARM64="a68a61a84452ca250ce0368202521965ca9cc9d801a404f1dc9008ac6cf677
 HY2_MODULE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/modules/hysteria2.sh"
 HY2_MODULE_SHA256="4192f853a293e8491ecfdbe94ab51b324a64d812223d0f8b525294b9b661c486"
 # ----------------------------- DDNS-go 官方独立服务 ----------------------------
-DDNS_GO_BIN="/usr/local/lib/ss2022/ddns-go"
+DDNS_GO_BIN="/usr/local/lib/vps-bootstrap-ddns/ddns-go"
 DDNS_GO_DIR="/etc/ss2022-ddns-go"
 DDNS_GO_CONFIG="/etc/ss2022-ddns-go/config.yaml"
 DDNS_GO_MARKER="/etc/ss2022-ddns-go/.vps-bootstrap-owned"
@@ -11205,7 +11205,7 @@ ddns_go_install() {
     read -rp "输入 INSTALL 确认安装： " answer
     [[ "$answer" == INSTALL ]] || { echo "已取消。"; return 0; }
     ddns_go_fetch_upstream || return 1
-    if ! mkdir -p -m 700 /usr/local/lib/ss2022 "$DDNS_GO_DIR" ||
+    if ! mkdir -p -m 700 /usr/local/lib/vps-bootstrap-ddns "$DDNS_GO_DIR" ||
        ! install -m 755 "$DDNS_GO_CANDIDATE" "$DDNS_GO_BIN"; then
         echo "[错误] 安装文件失败。"; ddns_go_cleanup; return 1
     fi
