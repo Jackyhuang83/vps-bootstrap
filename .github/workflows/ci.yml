@@ -15,6 +15,7 @@ on:
       - "tests/test-gfw-remote.sh"
       - "tests/test-gfw-history.sh"
       - "tests/test-ip-family-status.sh"
+      - "tests/test-ddns-go.sh"
       - "tests/test-reality-sni.sh"
       - "tests/test-xray-restart.sh"
       - "tests/test-dashboard-nodes.sh"
@@ -45,6 +46,7 @@ on:
       - "tests/test-gfw-remote.sh"
       - "tests/test-gfw-history.sh"
       - "tests/test-ip-family-status.sh"
+      - "tests/test-ddns-go.sh"
       - "tests/test-reality-sni.sh"
       - "tests/test-xray-restart.sh"
       - "tests/test-dashboard-nodes.sh"
@@ -132,6 +134,12 @@ jobs:
           bash -n tests/test-ip-family-status.sh
           shellcheck --severity=error tests/test-ip-family-status.sh
           bash tests/test-ip-family-status.sh
+
+      - name: Official DDNS-go installation and ownership regression
+        run: |
+          bash -n tests/test-ddns-go.sh
+          shellcheck --severity=error tests/test-ddns-go.sh
+          bash tests/test-ddns-go.sh
 
       - name: Portable mktemp and updater regression
         run: bash tests/test-mktemp.sh
