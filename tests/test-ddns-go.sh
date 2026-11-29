@@ -66,4 +66,7 @@ grep -Fq '7) ddns_go_menu ;;' "$src"
 grep -Fq '7. DDNS-go 动态域名管理' "$src"
 grep -Fq '6) server_tool_set_ip_family_mode dual; pause ;;' "$src"
 grep -Fq '127.0.0.1:9876' "$src"
+grep -Fq 'DDNS_GO_BIN="/usr/local/lib/vps-bootstrap-ddns/ddns-go"' "$src"
+# Full uninstall deletes /usr/local/lib/ss2022; DDNS's own path must survive.
+grep -Fq 'rm -rf /etc/ss2022-xray /etc/ss2022-realm "$STATE_DIR" /usr/local/lib/ss2022 /var/log/ss2022' "$src"
 echo "DDNS_GO_OFFLINE_REGRESSION_PASS"
