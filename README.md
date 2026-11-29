@@ -160,7 +160,7 @@ Realm 首页只显示简短版本号、运行状态和规则数量，例如 `Rea
 - **菜单：** 安装、查看版本与服务状态、升级（失败恢复旧版）、重启、最近 50 条日志、网页访问帮助、卸载（保留配置）。
 - **支持环境：** Debian/Ubuntu + systemd，x86_64/amd64 和 aarch64/arm64；Alpine/OpenRC 暂不开放此菜单，避免未经验证的服务管理行为。
 - **上游来源：** 通过 `jeessy2/ddns-go` 官方 GitHub Releases latest API 获取资产，以官方 Release API 中 SHA256 digest 校验，拒绝无 digest、版本不符或无法联网下载。程序由作者实现服务安装/卸载，脚本只负责调用及归属隔离。
-- **管理隔离：** 官方程序存放在 `/usr/local/lib/ss2022/ddns-go`，配置路径为 `/etc/ss2022-ddns-go/config.yaml`，创建独立 `ddns-go.service`。如检测已有 DDNS-go 服务/二进制/同名 Docker 容器，不接管或覆盖。
+- **管理隔离：** 官方程序存放在 `/usr/local/lib/vps-bootstrap-ddns/ddns-go`，配置路径为 `/etc/ss2022-ddns-go/config.yaml`，创建独立 `ddns-go.service`。如检测已有 DDNS-go 服务/二进制/同名 Docker 容器，不接管或覆盖。
 - **默认安全：** 网页只监听 `127.0.0.1:9876`，不开放云防火墙、系统防火墙或公网管理端口。首次安装后需在网页自行配置 DNS 服务商的**最小权限 Token**、域名与 A/AAAA，才开始真正更新 DNS。
 - **本机网页登录：** 在自己的 Mac/电脑终端运行 `ssh -L 9876:127.0.0.1:9876 root@VPS公网IP`，保持连接，再访问 `http://127.0.0.1:9876`。如要在 iPhone 上访问，需要自行将此仅本地监听服务接入已授权的 Cloudflare Tunnel + Access，**不要直接放开 9876 公网端口**。
 - **WARP/NAT 注意：** 自动检测到的公网出口 IP 可能是 WARP、SNAT 或云 NAT 地址，不等于代理 VPS 的公网入口 IP；要在官方 DDNS-go 页面为要解析的域名选择正确的获取方式并核实解析结果。对于固定 IP 的 VPS，不一定需要 DDNS。
