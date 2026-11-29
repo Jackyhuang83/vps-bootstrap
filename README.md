@@ -4,6 +4,8 @@
 
 当前正式版本：**v1.9.1**
 
+当前开发版本：**v1.9.2-dev1**（DDNS-go 集成候选；尚待 VPS 实机验收）
+
 项目以单一交互式 Bash 脚本 `ss2022.sh` 为入口，整合 **SS2022、SS2022 + ShadowTLS v3、VLESS Reality、Snell v5**，并提供 WARP 出口、链式落地、规则分流、Realm L4 端口转发、组件管理、服务器工具、服务器测试与脚本自更新。
 
 > v1.9.1 为当前稳定正式版。Debian / Ubuntu + systemd 正式支持；Alpine 3.21 + OpenRC 正式支持 SS2022、ShadowTLS v3、VLESS Reality、Realm 以及服务器管理/测试。Snell v5 与 Cloudflare WARP 在 Alpine 暂不开放。
@@ -150,6 +152,23 @@ Realm 首页只显示简短版本号、运行状态和规则数量，例如 `Rea
 首页将「核心运行状态」与「节点部署状态」分开显示：sing-box 列出 SS2022 和 ShadowTLS v3（含已配置的 TCP/UDP 端口）；Xray 列出 VLESS Reality；Snell 列出 Snell v5。仅下载/安装了核心程序且没有节点配置时，显示「仅安装核心」，并明确标记对应协议「未部署」。
 
 「已部署」只表示检测到对应节点配置，并不代表网络连通；「运行中」表示服务活跃，不等于客户端已通过连接测试。原有已部署协议统计仍保留，避免误解为所有核心都需要同时运行。
+
+---
+
+## DDNS-go 动态域名管理（v1.9.2-dev1，待 VPS 验收）
+
+在 **服务器管理工具 → 8. IPv4 / IPv6 管理 → 7. DDNS-go 动态域名管理** 中，直接管理上游 [jeessy2/ddns-go](https://github.com/jeessy2/ddns-go) 官方 Linux 程序，不自行实现 DDNS 客户端。支持 Cloudflare、阿里云、腾讯云/DNSPod 等官方内置服务商；自动更新 A/AAAA、多个域名和记录的能力由上游程序提供。
+
+- **菜单：** 安装、查看版本与服务状态、升级（失败恢复旧版）、重启、最近 50 条日志、网页访问帮助、卸载（保留配置）。
+- **支持环境：** Debian/Ubuntu + systemd，x86_64/amd64 和 aarch64/arm64；Alpine/OpenRC 暂不开放此菜单，避免未经验证的服务管理行为。
+- **上游来源：** 通过 `jeessy2/ddns-go` 官方 GitHub Releases latest API 获取资产，以官方 Release API 中 SHA256 digest 校验，拒绝无 digest、版本不符或无法联网下载。程序由作者实现服务安装/卸载，脚本只负责调用及归属隔离。
+- **管理隔离：** 官方程序存放在 `/usr/local/lib/vps-bootstrap-ddns/ddns-go`，配置路径为 `/etc/ss2022-ddns-go/config.yaml`，创建独立 `ddns-go.service`。如检测已有 DDNS-go 服务/二进制/同名 Docker 容器，不接管或覆盖。
+- **默认安全：** 网页只监听 `127.0.0.1:9876`，不开放云防火墙、系统防火墙或公网管理端口。首次安装后需在网页自行配置 DNS 服务商的**最小权限 Token**、域名与 A/AAAA，才开始真正更新 DNS。
+- **本机网页登录：** 在自己的 Mac/电脑终端运行 `ssh -L 9876:127.0.0.1:9876 root@VPS公网IP`，保持连接，再访问 `http://127.0.0.1:9876`。如要在 iPhone 上访问，需要自行将此仅本地监听服务接入已授权的 Cloudflare Tunnel + Access，**不要直接放开 9876 公网端口**。
+- **WARP/NAT 注意：** 自动检测到的公网出口 IP 可能是 WARP、SNAT 或云 NAT 地址，不等于代理 VPS 的公网入口 IP；要在官方 DDNS-go 页面为要解析的域名选择正确的获取方式并核实解析结果。对于固定 IP 的 VPS，不一定需要 DDNS。
+- **卸载行为：** 子菜单卸载官方服务并保留 YAML 与 API Token 以便未来恢复；工具箱「完全卸载脚本」也不会自动停止这个独立 DNS 更新服务，避免意外中断域名记录维护。
+- **仓库隐私：** `vps-bootstrap` 是私有仓库；普通 `raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/ss2022.sh` 不支持匿名下载。已有 VPS 若使用私有仓库鉴权方式更新，请继续使用经认证的途径，不要在 Shell 历史或公开日志中粘贴 GitHub Token。
+- **验证等级：** 源码与 CI 离线回归只验证菜单集成、SHA256/所有权保护及失败回滚逻辑；真实 DNS 记录成功更新须在 VPS 登录后配置域名并实测，未实测前不宣称 DDNS 已上线成功。
 
 ---
 

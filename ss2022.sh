@@ -3,7 +3,7 @@
 # 项目名称: vps-bootstrap / ss2022.sh
 # 用途    : VPS 代理协议、服务端分流、Realm 端口转发的一体化管理脚本
 # 快捷命令: ss2022（proxy 仅在路径未被其它程序占用时创建）
-# 当前版本: v1.9.1
+# 当前版本: v1.9.2-dev1
 # Reality SNI：从 10 个可信候选有限探测，优先显示最多 5 个 TLS 合规目标；不扫描公网，不依赖 ASN。
 # Surge VLESS Reality: 支持官方 [Proxy] 文本格式（Surge iOS 6.0.0+ / Mac 6.12.0+）。
 #
@@ -723,8 +723,12 @@
 #
 # 注意: v1.9.0 为稳定正式版；Alpine 3.21 上 Snell v5 与 Cloudflare WARP 仍受官方组件兼容性限制。
 # ==============================================================================
+# v1.9.2-dev1:
+#   - 集成官方 DDNS-go 到 IPv4/IPv6 管理子菜单；官方 SHA256 验证、服务归属隔离和升级回滚。
+#   - 默认管理界面仅监听本机；安装路径独立于工具箱完全卸载清理目录。
+#   - 尚未通过 VPS 真实 DNS 记录更新验收；正式稳定版本维持 v1.9.1。
 # [01] 常量与路径
-SCRIPT_VERSION="v1.9.1"
+SCRIPT_VERSION="v1.9.2-dev1"
 # ----------------------------- 脚本自更新 --------------------------------------
 SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/ss2022.sh"
 SCRIPT_INSTALL_PATH="/usr/local/bin/ss2022"
@@ -847,6 +851,14 @@ HY2_SHA256_AMD64="907ba8c9693edb104b20582681fb7dc15639d5b64a9cbb616a7b539190a866
 HY2_SHA256_ARM64="a68a61a84452ca250ce0368202521965ca9cc9d801a404f1dc9008ac6cf677a7"
 HY2_MODULE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/modules/hysteria2.sh"
 HY2_MODULE_SHA256="4192f853a293e8491ecfdbe94ab51b324a64d812223d0f8b525294b9b661c486"
+# ----------------------------- DDNS-go 官方独立服务 ----------------------------
+DDNS_GO_BIN="/usr/local/lib/vps-bootstrap-ddns/ddns-go"
+DDNS_GO_DIR="/etc/ss2022-ddns-go"
+DDNS_GO_CONFIG="/etc/ss2022-ddns-go/config.yaml"
+DDNS_GO_MARKER="/etc/ss2022-ddns-go/.vps-bootstrap-owned"
+DDNS_GO_SERVICE="ddns-go"
+DDNS_GO_WORKDIR=""
+DDNS_GO_CANDIDATE=""
 # ----------------------------- Realm L4 端口转发 -------------------------------
 # 固定官方稳定版本；下载后使用 GitHub Release API 返回的 asset digest 进行 SHA256 校验。
 REALM_VERSION="2.9.6"
@@ -9152,6 +9164,7 @@ full_uninstall() {
     echo -e "${RED}此操作会删除本脚本管理的协议核心、节点/分流/端口转发配置与服务。不会删除服务器原有 xray.service 或 realm.service。${PLAIN}"
     echo -e "${YELLOW}[保留] 服务器工具中由你主动设置的 BBR、DNS、SSH 端口和 IPv4/IPv6 地址优先级不会自动回滚。${PLAIN}"
     echo -e "${YELLOW}[说明] 这些属于服务器系统设置；自动恢复可能改变网络或 SSH 可达性，需要时请在卸载前通过对应菜单手动恢复。${PLAIN}"
+    echo -e "${YELLOW}[保留] DDNS-go 为独立服务；完全卸载工具箱不会停用 DDNS，请在 IPv4/IPv6 → DDNS-go 菜单单独卸载。${PLAIN}"
     echo ""
     read -rp "确认彻底卸载？请输入 DELETE: " yes
     [[ "$yes" == "DELETE" ]] || { echo "已取消。"; sleep 1; return; }
@@ -11074,6 +11087,233 @@ server_tool_ip_family_status() {
     echo "  地址优先级      : $(server_tool_ip_priority_status)"
 }
 
+
+# Native upstream ddns-go: adapt installation only, never implement DNS updates.
+ddns_go_platform_ok() {
+    [[ "$PLATFORM_INIT" == systemd && "$PLATFORM_OS" != alpine ]]
+}
+
+ddns_go_asset_name() {
+    local arch
+    case "$1" in
+        x86_64|amd64) arch=x86_64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) echo "[错误] DDNS-go 不支持此 CPU 架构。" >&2; return 1 ;;
+    esac
+    printf 'ddns-go_%s_linux_%s.tar.gz\n' "$2" "$arch"
+}
+
+ddns_go_owned() {
+    [[ -f "$DDNS_GO_MARKER" && -x "$DDNS_GO_BIN" ]] || return 1
+    systemctl cat "$DDNS_GO_SERVICE" 2>/dev/null | grep -Fq "$DDNS_GO_BIN"
+}
+
+ddns_go_cleanup() {
+    [[ -z "$DDNS_GO_WORKDIR" || ! -d "$DDNS_GO_WORKDIR" ]] || rm -rf -- "$DDNS_GO_WORKDIR"
+    DDNS_GO_WORKDIR=""
+    DDNS_GO_CANDIDATE=""
+}
+
+ddns_go_fetch_upstream() {
+    local meta archive name url digest expected actual tag version
+    for name in curl jq sha256sum tar; do
+        command -v "$name" >/dev/null 2>&1 || {
+            echo "[错误] 缺少 $name，请先通过系统包管理器安装。"; return 1;
+        }
+    done
+    DDNS_GO_WORKDIR=$(mktemp -d /tmp/ss2022-ddns-go.XXXXXXXX) || return 1
+    meta="$DDNS_GO_WORKDIR/release.json"
+    if ! curl --noproxy '*' -fsSL --retry 2 --connect-timeout 10 --max-time 40 \
+        -H 'Accept: application/vnd.github+json' \
+        'https://api.github.com/repos/jeessy2/ddns-go/releases/latest' -o "$meta"; then
+        echo "[错误] 官方 GitHub Release API 无法访问。"
+        ddns_go_cleanup; return 1
+    fi
+    tag=$(jq -r '.tag_name // empty' "$meta")
+    if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "[错误] 官方版本号验证失败。"
+        ddns_go_cleanup; return 1
+    fi
+    version=$(printf '%s' "$tag" | cut -c2-)
+    name=$(ddns_go_asset_name "$(uname -m)" "$version") || { ddns_go_cleanup; return 1; }
+    url=$(jq -r --arg n "$name" '.assets[]? | select(.name==$n) | .browser_download_url // empty' "$meta" | head -n1)
+    digest=$(jq -r --arg n "$name" '.assets[]? | select(.name==$n) | .digest // empty' "$meta" | head -n1)
+    expected=$(printf '%s' "$digest" | sed 's/^sha256://')
+    if [[ "$url" != "https://github.com/jeessy2/ddns-go/releases/download/$tag/$name" ||
+          ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "[错误] 资产来源或 SHA256 信息不足，拒绝未经验证的安装。"
+        ddns_go_cleanup; return 1
+    fi
+    archive="$DDNS_GO_WORKDIR/$name"
+    if ! curl --noproxy '*' -fL --retry 2 --connect-timeout 10 --max-time 120 "$url" -o "$archive"; then
+        echo "[错误] 官方资产下载失败。"
+        ddns_go_cleanup; return 1
+    fi
+    actual=$(sha256sum "$archive" | awk '{print $1}')
+    if [[ "$actual" != "$expected" ]]; then
+        echo "[错误] 安装包 SHA256 校验失败。"
+        ddns_go_cleanup; return 1
+    fi
+    if ! tar -tzf "$archive" | grep -Fxq ddns-go; then
+        echo "[错误] 安装包内缺少官方程序。"
+        ddns_go_cleanup; return 1
+    fi
+    DDNS_GO_CANDIDATE="$DDNS_GO_WORKDIR/ddns-go"
+    if ! tar -xOzf "$archive" ddns-go > "$DDNS_GO_CANDIDATE"; then
+        ddns_go_cleanup; return 1
+    fi
+    chmod 700 "$DDNS_GO_CANDIDATE"
+    if [[ "$("$DDNS_GO_CANDIDATE" -v 2>/dev/null)" != "$tag" ]]; then
+        echo "[错误] 程序版本与上游 Release 不一致。"
+        ddns_go_cleanup; return 1
+    fi
+    echo "[通过] 官方 $tag 及 SHA256 验证成功。"
+}
+
+ddns_go_status() {
+    echo "══════════ DDNS-go 状态 ══════════"
+    if ddns_go_owned; then
+        echo "管理归属：vps-bootstrap"
+        echo "程序版本：$("$DDNS_GO_BIN" -v 2>/dev/null || echo 未知)"
+        echo "运行状态：$(systemctl is-active "$DDNS_GO_SERVICE" 2>/dev/null || true)"
+        echo "开机自启：$(systemctl is-enabled "$DDNS_GO_SERVICE" 2>/dev/null || true)"
+        echo "网页地址：http://127.0.0.1:9876（仅本机监听）"
+        echo "配置路径：$DDNS_GO_CONFIG（不打印 API 凭据）"
+    elif [[ -e "$DDNS_GO_BIN" || -e "$DDNS_GO_MARKER" ]] ||
+         systemctl cat "$DDNS_GO_SERVICE" >/dev/null 2>&1; then
+        echo "[警告] 已存在非托管或归属异常的 DDNS-go，拒绝自动接管。"
+    else
+        echo "状态：尚未安装"
+    fi
+    echo "注意：WARP/云 NAT 的出口 IPv4 可能不是 VPS 公网入口 IP。"
+}
+
+ddns_go_install() {
+    local answer
+    ddns_go_platform_ok || { echo "[提示] 仅支持 Debian/Ubuntu + systemd。"; return 1; }
+    if ddns_go_owned; then
+        echo "[提示] 已安装，请使用状态或升级菜单。"; return 0
+    fi
+    if [[ -e "$DDNS_GO_BIN" || -e "$DDNS_GO_MARKER" ]] ||
+       systemctl cat "$DDNS_GO_SERVICE" >/dev/null 2>&1 ||
+       command -v ddns-go >/dev/null 2>&1; then
+        echo "[阻止] 检测到 DDNS-go 现有安装或异常残留，拒绝覆盖。"
+        return 1
+    fi
+    if command -v docker >/dev/null 2>&1 &&
+       docker container inspect ddns-go >/dev/null 2>&1; then
+        echo "[阻止] 已存在 ddns-go Docker 容器，避免重复同步。"
+        return 1
+    fi
+    echo "仅安装官方 DDNS-go 服务，Web 绑定 127.0.0.1:9876；不会改代理或防火墙。"
+    read -rp "输入 INSTALL 确认安装： " answer
+    [[ "$answer" == INSTALL ]] || { echo "已取消。"; return 0; }
+    ddns_go_fetch_upstream || return 1
+    if ! mkdir -p -m 700 /usr/local/lib/vps-bootstrap-ddns "$DDNS_GO_DIR" ||
+       ! install -m 755 "$DDNS_GO_CANDIDATE" "$DDNS_GO_BIN"; then
+        echo "[错误] 安装文件失败。"; ddns_go_cleanup; return 1
+    fi
+    chmod 700 "$DDNS_GO_DIR"
+    printf 'v1\n' > "$DDNS_GO_MARKER"
+    chmod 600 "$DDNS_GO_MARKER"
+    "$DDNS_GO_BIN" -s install -l 127.0.0.1:9876 -c "$DDNS_GO_CONFIG"
+    if ! ddns_go_owned || ! systemctl is-active --quiet "$DDNS_GO_SERVICE"; then
+        echo "[错误] 官方服务启动或归属验证失败，尝试回滚。"
+        if ddns_go_owned; then
+            "$DDNS_GO_BIN" -s uninstall -l 127.0.0.1:9876 -c "$DDNS_GO_CONFIG" || true
+        fi
+        if ! systemctl cat "$DDNS_GO_SERVICE" >/dev/null 2>&1; then
+            rm -f "$DDNS_GO_BIN" "$DDNS_GO_MARKER"
+        fi
+        ddns_go_cleanup; return 1
+    fi
+    ddns_go_cleanup
+    echo "[成功] DDNS-go 已安装并运行；请在网页配置域名与 DNS API Token。"
+}
+
+ddns_go_upgrade() {
+    local backup
+    ddns_go_owned || { echo "[阻止] 仅可升级本工具箱管理的服务。"; return 1; }
+    ddns_go_fetch_upstream || return 1
+    if [[ "$("$DDNS_GO_BIN" -v 2>/dev/null)" == "$("$DDNS_GO_CANDIDATE" -v 2>/dev/null)" ]]; then
+        echo "已是官方最新版本，无需重启。"
+        ddns_go_cleanup; return 0
+    fi
+    backup="$DDNS_GO_WORKDIR/previous"
+    if ! cp -p "$DDNS_GO_BIN" "$backup" ||
+       ! install -m 755 "$DDNS_GO_CANDIDATE" "$DDNS_GO_BIN"; then
+        [[ ! -f "$backup" ]] || cp -p "$backup" "$DDNS_GO_BIN"
+        ddns_go_cleanup; return 1
+    fi
+    if ! systemctl restart "$DDNS_GO_SERVICE" ||
+       ! systemctl is-active --quiet "$DDNS_GO_SERVICE"; then
+        echo "[错误] 新版本启动失败，回滚原版。"
+        if ! cp -p "$backup" "$DDNS_GO_BIN"; then
+            echo "[严重] 原程序恢复失败，备份仍保留于：$backup"; return 1
+        fi
+        systemctl restart "$DDNS_GO_SERVICE" || true
+        ddns_go_cleanup; return 1
+    fi
+    ddns_go_cleanup
+    echo "[成功] 已升级 DDNS-go；配置与密钥未更改。"
+}
+
+ddns_go_remove() {
+    local answer
+    ddns_go_owned || { echo "[阻止] 服务不属于本工具箱。"; return 1; }
+    echo "[警告] 卸载后公网 IP 变化将不再自动更新 DNS。"
+    echo "[保留] 域名与 API 凭据配置将保留在 $DDNS_GO_CONFIG。"
+    read -rp "输入 REMOVE-DDNS 确认： " answer
+    [[ "$answer" == REMOVE-DDNS ]] || { echo "已取消。"; return 0; }
+    "$DDNS_GO_BIN" -s uninstall -l 127.0.0.1:9876 -c "$DDNS_GO_CONFIG"
+    if systemctl cat "$DDNS_GO_SERVICE" >/dev/null 2>&1 ||
+       systemctl is-active --quiet "$DDNS_GO_SERVICE"; then
+        echo "[错误] 上游服务仍存在；保留二进制和标记以便恢复。"
+        return 1
+    fi
+    rm -f "$DDNS_GO_BIN" "$DDNS_GO_MARKER"
+    echo "[成功] DDNS-go 服务已卸载；配置文件已保留。"
+}
+
+ddns_go_menu() {
+    local c
+    if ! ddns_go_platform_ok; then
+        echo "[提示] 此功能目前仅支持 Debian/Ubuntu + systemd。"
+        pause; return
+    fi
+    while true; do
+        clear
+        echo -e "$CYAN════════════ DDNS-go 动态域名管理 ════════════$PLAIN"
+        echo "  1. 安装 DDNS-go（官方版）"
+        echo "  2. 查看版本 / 状态 / 开机自启"
+        echo "  3. 升级官方正式版（失败回滚）"
+        echo "  4. 重启 DDNS-go"
+        echo "  5. 查看最近 50 条日志"
+        echo "  6. 网页配置入口与安全访问方法"
+        echo "  7. 卸载 DDNS-go（保留配置）"
+        echo "  0. 返回"
+        read -rp "请选择 [0-7]: " c
+        case "$c" in
+            1) ddns_go_install; pause ;;
+            2) ddns_go_status; pause ;;
+            3) ddns_go_upgrade; pause ;;
+            4) if ddns_go_owned; then systemctl restart "$DDNS_GO_SERVICE"; ddns_go_status
+               else echo "[阻止] 不是托管服务。"; fi; pause ;;
+            5) if ddns_go_owned; then journalctl -u "$DDNS_GO_SERVICE" -n 50 --no-pager
+               else echo "[阻止] 不是托管服务。"; fi; pause ;;
+            6) echo "Web: http://127.0.0.1:9876（仅 VPS 本机）"
+               echo "在 Mac/PC 本机运行：ssh -L 9876:127.0.0.1:9876 root@VPS公网IP"
+               echo "保持 SSH 连接，本机浏览器打开 http://127.0.0.1:9876。"
+               echo "手机访问可自行接入现有 Cloudflare Tunnel + Access。不要公网开放 9876。"
+               echo "网页中选择 DNS 服务商、受限 API Token、域名及 IPv4/IPv6。"
+               echo "注意：WARP/NAT 出口不一定是正确的 DNS 入口 IP。"; pause ;;
+            7) ddns_go_remove; pause ;;
+            0) return ;;
+            *) sleep 1 ;;
+        esac
+    done
+}
+
 server_tool_ip_family_management() {
     local c
     while true; do
@@ -11089,8 +11329,10 @@ server_tool_ip_family_management() {
         echo "  4. 关闭 IPv4（仅保留 IPv6 公网通信）"
         echo "  5. 关闭 IPv6（仅保留 IPv4 公网通信）"
         echo "  6. 恢复 IPv4 + IPv6 双栈公网通信"
+        echo "  ------------------------------------------"
+        echo "  7. DDNS-go 动态域名管理"
         echo "  0. 返回"
-        read -rp "请选择 [0-6]: " c
+        read -rp "请选择 [0-7]: " c
         case "$c" in
             1) server_tool_ip_priority_management ;;
             2) routing_global_ip_family_management ;;
@@ -11098,6 +11340,7 @@ server_tool_ip_family_management() {
             4) server_tool_set_ip_family_mode ipv6-only; pause ;;
             5) server_tool_set_ip_family_mode ipv4-only; pause ;;
             6) server_tool_set_ip_family_mode dual; pause ;;
+            7) ddns_go_menu ;;
             0) return ;;
             *) sleep 1 ;;
         esac
