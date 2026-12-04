@@ -1,0 +1,14 @@
+# Example for a dedicated locally-managed tunnel. Replace placeholders locally.
+tunnel: REPLACE_WITH_TUNNEL_ID
+credentials-file: /etc/cloudflared/REPLACE_WITH_TUNNEL_ID.json
+ingress:
+  - hostname: downloads.example.invalid
+    service: http://127.0.0.1:18765
+    originRequest:
+      httpHostHeader: 127.0.0.1:18765
+      access:
+        required: true
+        teamName: REPLACE_WITH_TEAM_NAME
+        audTag:
+          - REPLACE_WITH_APPLICATION_AUDIENCE
+  - service: http_status:404
