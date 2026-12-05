@@ -30,8 +30,8 @@ def render(kind, raw, timeout_ms=1000):
         # Preserve existing per-policy test-timeout; do not change global settings.
         refs = ', '.join(nodes)
         return '\n'.join([f'{GROUP}-Smart = smart, {refs}',
-                          f'{GROUP}-Balance = load-balance, {refs}, evaluate-before-use=true',
-                          f'{GROUP}-Fallback = fallback, {refs}, evaluate-before-use=true']) + '\n'
+                          f'{GROUP}-Balance = load-balance, {refs}, url={TEST_URL}, interval=30, evaluate-before-use=true',
+                          f'{GROUP}-Fallback = fallback, {refs}, url={TEST_URL}, interval=30, evaluate-before-use=true']) + '\n'
     if kind == 'karing':
         return json.dumps({'group_name': GROUP, 'mode': 'Auto Select', 'members': nodes,
                            'format': 'manual-setup-only'}, ensure_ascii=False, indent=2) + '\n'

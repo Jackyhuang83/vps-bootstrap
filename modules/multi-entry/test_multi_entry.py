@@ -1,6 +1,5 @@
 import json
 import unittest
-import yaml
 from multi_entry import render, load_state, save_state
 import tempfile
 from pathlib import Path
@@ -18,6 +17,7 @@ class NativeGroups(unittest.TestCase):
         self.assertIn('fallback, HK-A, JP-B, 台湾 C', s)
         self.assertNotIn('test-timeout', s)
         self.assertEqual(s.count('evaluate-before-use=true'), 2)
+        self.assertEqual(s.count('url=https://www.gstatic.com/generate_204, interval=30'), 2)
     def test_karing(self):
         s = json.loads(render('karing', self.nodes))
         self.assertEqual(s['format'], 'manual-setup-only')
@@ -30,7 +30,9 @@ class NativeGroups(unittest.TestCase):
         self.assertNotIn('timeout', s)
     def test_mihomo(self):
         for ms in (250, 500, 1000, 2000, 3000):
-            s = yaml.safe_load(render('mihomo', self.nodes, ms))[0]
+            fragment = render('mihomo', self.nodes, ms)
+            self.assertTrue(fragment.startswith('- '))
+            s = json.loads(fragment[2:])
             self.assertEqual(s['timeout'], ms)
             self.assertEqual(s['strategy'], 'round-robin')
             self.assertEqual(s['proxies'], self.nodes)

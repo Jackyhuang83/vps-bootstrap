@@ -26,6 +26,8 @@ on:
       - "tests/test-snell-warp-uid.sh"
       - "modules/snell-v6.sh"
       - "modules/hysteria2.sh"
+      - "modules/multi-entry/**"
+      - "tests/test_multi_entry_integration.py"
       - "tests/test-hysteria2.sh"
       - "README.md"
       - ".github/workflows/ci.yml"
@@ -57,6 +59,8 @@ on:
       - "tests/test-snell-warp-uid.sh"
       - "modules/snell-v6.sh"
       - "modules/hysteria2.sh"
+      - "modules/multi-entry/**"
+      - "tests/test_multi_entry_integration.py"
       - "tests/test-hysteria2.sh"
       - "README.md"
       - ".github/workflows/ci.yml"
@@ -78,6 +82,11 @@ jobs:
       - name: Bash syntax check
         run: |
           bash -n ss2022.sh
+
+      - name: Native multi-entry fragment and menu integration
+        run: |
+          python3 -m unittest discover -s modules/multi-entry -p 'test_*.py'
+          python3 tests/test_multi_entry_integration.py
 
       - name: ShellCheck
         run: |
