@@ -1,0 +1,24 @@
+# Exact public Xray v26.3.27 release asset digests, verified against
+# upstream Release asset metadata. Not credentials. Keep all default rules.
+# Limited to the affected JFrog rule, exact digest, and audited script paths.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "jfrog-identity-token"
+
+[[rules.allowlists]]
+description = "Two verified public Xray v26.3.27 SHA256 digests"
+condition = "AND"
+regexTarget = "secret"
+regexes = [
+  '''^23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae$''',
+  '''^4d30283ae614e3057f730f67cd088a42be6fdf91f8639d82cb69e48cde80413c$''',
+]
+paths = [
+  '''(^|/)ss2022\.sh$''',
+  '''(^|/)ss2022\.next\.sh$''',
+  '''(^|/)ss2022\.next\.v1\.8\.1(?:-dev(?:9|10))?\.sh$''',
+  '''(^|/)ss2022\.next\.v1\.9\.0(?:-dev(?:[1-9]|10|11))?\.sh$''',
+  '''(^|/)ss2022\.next\.v1\.9\.1\.sh$''',
+]
