@@ -68,6 +68,9 @@ permissions:
 
 jobs:
   validate:
+    concurrency:
+      group: vps-ci-validate-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     name: Validate ss2022.sh
     runs-on: ubuntu-latest
 

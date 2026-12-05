@@ -13,6 +13,9 @@ on:
       - 'scripts/ss2022-ipv6-first-ab.py'
 jobs:
   python:
+    concurrency:
+      group: vps-ipv6-first-ci-python-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
