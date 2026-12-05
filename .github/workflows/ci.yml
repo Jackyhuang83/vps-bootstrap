@@ -26,6 +26,9 @@ on:
       - "tests/test-snell-warp-uid.sh"
       - "modules/snell-v6.sh"
       - "modules/hysteria2.sh"
+      - "modules/multi-entry/**"
+      - "tests/test_multi_entry_integration.py"
+      - "tests/test_multi_entry_native.py"
       - "tests/test-hysteria2.sh"
       - "README.md"
       - ".github/workflows/ci.yml"
@@ -57,6 +60,9 @@ on:
       - "tests/test-snell-warp-uid.sh"
       - "modules/snell-v6.sh"
       - "modules/hysteria2.sh"
+      - "modules/multi-entry/**"
+      - "tests/test_multi_entry_integration.py"
+      - "tests/test_multi_entry_native.py"
       - "tests/test-hysteria2.sh"
       - "README.md"
       - ".github/workflows/ci.yml"
@@ -74,10 +80,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Bash syntax check
         run: |
           bash -n ss2022.sh
+
+      - name: Native multi-entry fragment and menu integration
+        run: |
+          python3 -m unittest discover -s modules/multi-entry -p 'test_*.py'
+          python3 tests/test_multi_entry_integration.py
+          python3 tests/test_multi_entry_native.py --self-test
 
       - name: ShellCheck
         run: |
@@ -201,6 +215,31 @@ jobs:
           snell_warp_uid_config_json 40000 > "$RUNNER_TEMP/snell-warp-sb/uid.json"
           "$RUNNER_TEMP/snell-warp-sb/sing-box" version
           "$RUNNER_TEMP/snell-warp-sb/sing-box" check -c "$RUNNER_TEMP/snell-warp-sb/uid.json"
+
+      - name: Multi-entry native core compatibility and isolated fault observations
+        shell: bash
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base="${EVENT_BEFORE:-}"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then base="HEAD^1"; fi
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && -n "$base" ]] &&
+             git cat-file -e "${base}^{commit}" 2>/dev/null &&
+             git diff --quiet "$base" HEAD -- modules/multi-entry tests/test_multi_entry_native.py .github/workflows/ci.yml; then
+            echo 'Native multi-entry validation skipped: no relevant changes.'
+            exit 0
+          fi
+          work=$(mktemp -d "$RUNNER_TEMP/multi-entry-native.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 https://github.com/SagerNet/sing-box/releases/download/v1.14.1/sing-box-1.14.1-linux-amd64.tar.gz -o "$work/sb.tar.gz"
+          echo "12cb2816b52febb356f6a885b740cc8758c3f30b8ae0ca8edba80f0d2d35343f  $work/sb.tar.gz" | sha256sum -c -
+          tar -xzf "$work/sb.tar.gz" --strip-components=1 -C "$work" sing-box-1.14.1-linux-amd64/sing-box
+          curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-v1-v1.19.34.gz -o "$work/mh.gz"
+          echo "0c07340a01408d033dda4088ea2a4c1e4d82aeed7b2f84f7c046e93b6ff3290c  $work/mh.gz" | sha256sum -c -
+          gzip -dc "$work/mh.gz" > "$work/mihomo"
+          chmod 700 "$work/mihomo"
+          python3 tests/test_multi_entry_native.py --sing-box "$work/sing-box" --mihomo "$work/mihomo" --legacy-sing-box "$RUNNER_TEMP/snell-warp-sb/sing-box" --surge-online
 
       - name: Validate generated Snell WARP IPv6 systemd unit
         shell: bash
