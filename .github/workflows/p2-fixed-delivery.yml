@@ -1,0 +1,77 @@
+name: P2 fixed stable delivery
+on:
+  push:
+    branches: [p2/github-hub-private-delivery-pilot]
+    paths: ['.github/workflows/p2-fixed-delivery.yml']
+permissions:
+  contents: read
+concurrency:
+  group: p2-fixed-delivery
+  cancel-in-progress: false
+jobs:
+  fixed-delivery:
+    if: github.repository == 'Jackyhuang83/vps-bootstrap' && github.ref == 'refs/heads/p2/github-hub-private-delivery-pilot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build and verify one fixed signed stable package
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          stage=$(mktemp -d "$RUNNER_TEMP/hub-fixed.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          base=7fb8a5959c8da811204ca01488e845135a5df440
+          dest=pilot/github-hub/fixed-v1.9.1
+          [[ ! -e "$dest" && ! -L "$dest" ]]
+          mkdir -p "$stage/source" "$stage/output" "$stage/tools"
+          git archive "$base" ss2022.sh modules/snell-v6.sh modules/hysteria2.sh | tar -x -C "$stage/source"
+          cp pilot/github-hub/package-modules.py pilot/github-hub/test-real-package.py "$stage/tools/"
+          sed -i -e 's/e467ef91611d6c1c5481f76284bb17e7ce532568/e01d5382dbb20fe0df24fdd3cbb588451e6ed0cb/' -e 's/b1e54654559abb9760aafea9e8dd533c54fe5469/5398a74fbc945d66f5e7e5cb890255cef92582ce/' -e 's/5ab2820fcdd1ae563a5c69637479ce92fcc5c8ea/9de161330c099ffd77ed365710c9109c76de4ec1/' "$stage/tools/test-real-package.py"
+          (cd "$stage/source"; python3 "$stage/tools/test-real-package.py" "$stage/output")
+          grep -Fxq 'SCRIPT_VERSION="v1.9.1"' "$stage/output/ss2022.sh"
+          digest=$(sha256sum "$stage/output/ss2022.sh" | cut -d' ' -f1)
+          jq -n --arg project "$GITHUB_REPOSITORY" --arg asset "$dest/ss2022.sh" --arg sha256 "$digest" '{schema:1,project:$project,version:"v1.9.1",asset:$asset,sha256:$sha256}' > "$stage/output/manifest.json"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$stage/key.pem" 2>/dev/null
+          openssl pkey -in "$stage/key.pem" -pubout -out "$stage/output/public.pem"
+          openssl dgst -sha256 -sign "$stage/key.pem" -out "$stage/output/manifest.sig" "$stage/output/manifest.json"
+          rm -f -- "$stage/key.pem"
+          openssl dgst -sha256 -verify "$stage/output/public.pem" -signature "$stage/output/manifest.sig" "$stage/output/manifest.json"
+          curl -q --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 90 --output "$stage/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $stage/gitleaks.tar.gz" | sha256sum --check --strict >/dev/null
+          tar -xzf "$stage/gitleaks.tar.gz" -C "$stage" gitleaks
+          for scan in source output; do
+            if ! "$stage/gitleaks" dir --config "$GITHUB_WORKSPACE/pilot/github-hub/package-gitleaks.toml" --redact=100 --no-banner --log-level=error "$stage/$scan" >"$stage/scan.log" 2>&1; then
+              echo HUB_FIXED_SECURITY_BLOCKED; exit 1
+            fi
+          done
+          echo HUB_FIXED_SECURITY_PASS
+          mkdir "$dest"
+          install -m 0755 "$stage/output/ss2022.sh" "$dest/ss2022.sh"
+          for file in manifest.json manifest.sig public.pem; do install -m 0644 "$stage/output/$file" "$dest/$file"; done
+          printf 'HUB_FIXED_PAYLOAD_SHA256=%s\n' "$digest"
+          printf 'HUB_FIXED_PUBLIC_KEY_SHA256=%s\n' "$(sha256sum "$dest/public.pem" | cut -d' ' -f1)"
+      - name: Persist only verified package to existing private candidate branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set +x +v
+          set -euo pipefail
+          dest=pilot/github-hub/fixed-v1.9.1
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          git add -- "$dest/ss2022.sh" "$dest/manifest.json" "$dest/manifest.sig" "$dest/public.pem"
+          expected=$(printf '%s\n' "$dest/manifest.json" "$dest/manifest.sig" "$dest/public.pem" "$dest/ss2022.sh")
+          [[ $(git diff --cached --name-only) == "$expected" ]]
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'build(p2): persist verified fixed stable private delivery v1.9.1'
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/p2/github-hub-private-delivery-pilot
+          printf 'HUB_FIXED_PRIVATE_COMMIT=%s\n' "$(git rev-parse HEAD)"
+          echo HUB_FIXED_DELIVERY_READY
