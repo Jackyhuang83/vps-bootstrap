@@ -7,6 +7,8 @@ on:
       - 'pilot/github-hub/test-real-package.py'
       - 'pilot/github-hub/package-modules.py'
       - 'pilot/github-hub/package-gitleaks.toml'
+      - 'pilot/github-hub/package-signed-update.py'
+      - 'pilot/github-hub/test-real-signed-package.py'
 permissions:
   contents: read
 concurrency:
@@ -29,6 +31,21 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/hub-package"
           python3 pilot/github-hub/test-package-modules.py
           python3 pilot/github-hub/test-real-package.py "$RUNNER_TEMP/hub-package"
+      - name: Verify signed update adapter against actual source
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          stage=$(mktemp -d "$RUNNER_TEMP/hub-update-fixture.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          status=$(curl -q --fail --silent --show-error --proto '=https' --tlsv1.2 --noproxy '*' --connect-timeout 10 --max-time 60 --output "$stage/bootstrap.sh" --write-out '%{http_code}' https://raw.githubusercontent.com/Jackyhuang83/github-hub/b4e3029a080bb2a60d42154ec639e05c11713ee1/bootstrap.sh)
+          [[ $status == 200 ]]
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$stage/key.pem" 2>/dev/null
+          openssl pkey -in "$stage/key.pem" -pubout -out "$stage/public.pem"
+          rm -f "$stage/key.pem"
+          mkdir -m 700 "$RUNNER_TEMP/hub-package/signed"
+          python3 pilot/github-hub/package-signed-update.py . "$stage/bootstrap.sh" "$stage/public.pem" "$RUNNER_TEMP/hub-package/signed/ss2022.sh"
+          python3 pilot/github-hub/test-real-signed-package.py "$RUNNER_TEMP/hub-package/signed/ss2022.sh"
       - name: Independent candidate secret scan
         shell: bash
         run: |
