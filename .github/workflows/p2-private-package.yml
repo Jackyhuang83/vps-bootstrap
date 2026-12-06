@@ -9,6 +9,7 @@ on:
       - 'pilot/github-hub/package-gitleaks.toml'
       - 'pilot/github-hub/package-signed-update.py'
       - 'pilot/github-hub/test-real-signed-package.py'
+      - 'pilot/github-hub/test-live-private-api.sh'
 permissions:
   contents: read
 concurrency:
@@ -22,7 +23,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - name: Verify exact source and offline loading
         shell: bash
         run: |
@@ -63,7 +64,31 @@ jobs:
             echo HUB_REAL_PACKAGE_SECURITY_BLOCKED
             exit 1
           fi
+      - name: Test same-repository private API using short-lived job authorization
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash pilot/github-hub/test-live-private-api.sh
+      - name: Scan repository history and working tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ $(git rev-parse --is-shallow-repository) == false ]]
+          config=pilot/github-hub/package-gitleaks.toml
+          if "$RUNNER_TEMP/gitleaks" git --config "$config" --redact=100 --no-banner --log-level=error --log-opts='--all' . >"$RUNNER_TEMP/hub-history.log" 2>&1; then
+            echo HUB_PRIVATE_HISTORY_SECURITY_PASS
+          else
+            echo HUB_PRIVATE_HISTORY_SECURITY_BLOCKED
+            exit 1
+          fi
+          if "$RUNNER_TEMP/gitleaks" dir --config "$config" --redact=100 --no-banner --log-level=error . >"$RUNNER_TEMP/hub-tree.log" 2>&1; then
+            echo HUB_PRIVATE_TREE_SECURITY_PASS
+          else
+            echo HUB_PRIVATE_TREE_SECURITY_BLOCKED
+            exit 1
+          fi
       - name: Remove private temporary data
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/hub-package" "$RUNNER_TEMP/hub-scan.log" "$RUNNER_TEMP/gitleaks.tar.gz" "$RUNNER_TEMP/gitleaks"
+        run: rm -rf -- "$RUNNER_TEMP/hub-package" "$RUNNER_TEMP/hub-scan.log" "$RUNNER_TEMP/hub-history.log" "$RUNNER_TEMP/hub-tree.log" "$RUNNER_TEMP/gitleaks.tar.gz" "$RUNNER_TEMP/gitleaks"
