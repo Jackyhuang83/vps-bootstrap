@@ -1,0 +1,51 @@
+name: P2 private package pilot
+on:
+  push:
+    branches: [p2/github-hub-private-delivery-pilot]
+    paths:
+      - '.github/workflows/p2-private-package.yml'
+      - 'pilot/github-hub/test-real-package.py'
+      - 'pilot/github-hub/package-modules.py'
+permissions:
+  contents: read
+concurrency:
+  group: p2-private-package-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  exact-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact source and offline loading
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/hub-package"
+          python3 pilot/github-hub/test-package-modules.py
+          python3 pilot/github-hub/test-real-package.py "$RUNNER_TEMP/hub-package"
+      - name: Independent candidate secret scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 2 --connect-timeout 10 --max-time 90 --output gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum --check --strict
+          tar -xzf gitleaks.tar.gz gitleaks
+          # Scan original module bytes too, not only their Base64 representation.
+          cp "$GITHUB_WORKSPACE/modules/snell-v6.sh" "$GITHUB_WORKSPACE/modules/hysteria2.sh" hub-package/
+          if ./gitleaks dir --redact=100 --no-banner --log-level=error hub-package >hub-scan.log 2>&1; then
+            echo HUB_REAL_PACKAGE_SECURITY_PASS
+          else
+            echo HUB_REAL_PACKAGE_SECURITY_BLOCKED
+            exit 1
+          fi
+      - name: Remove private temporary data
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/hub-package" "$RUNNER_TEMP/hub-scan.log" "$RUNNER_TEMP/gitleaks.tar.gz" "$RUNNER_TEMP/gitleaks"
