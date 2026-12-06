@@ -6,6 +6,7 @@ on:
       - '.github/workflows/p2-private-package.yml'
       - 'pilot/github-hub/test-real-package.py'
       - 'pilot/github-hub/package-modules.py'
+      - 'pilot/github-hub/package-gitleaks.toml'
 permissions:
   contents: read
 concurrency:
@@ -39,7 +40,7 @@ jobs:
           tar -xzf gitleaks.tar.gz gitleaks
           # Scan original module bytes too, not only their Base64 representation.
           cp "$GITHUB_WORKSPACE/modules/snell-v6.sh" "$GITHUB_WORKSPACE/modules/hysteria2.sh" hub-package/
-          if ./gitleaks dir --redact=100 --no-banner --log-level=error hub-package >hub-scan.log 2>&1; then
+          if ./gitleaks dir --config "$GITHUB_WORKSPACE/pilot/github-hub/package-gitleaks.toml" --redact=100 --no-banner --log-level=error hub-package >hub-scan.log 2>&1; then
             echo HUB_REAL_PACKAGE_SECURITY_PASS
           else
             echo HUB_REAL_PACKAGE_SECURITY_BLOCKED
