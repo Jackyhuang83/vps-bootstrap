@@ -1,6 +1,6 @@
 # Dev8 network tuning validation
 
-Status: first read-only VPS inventory received. Live tuning and actual client results are unverified.
+Status: the legacy buffer change was verified on one VPS. Removal of its timer on that host and client performance remain unverified.
 The application at the Dev8 baseline is untouched. No persistent HTB installation exists.
 
 ## 首轮实机验收和交接（2026-12-27）
@@ -15,18 +15,18 @@ The application at the Dev8 baseline is untouched. No persistent HTB installatio
 | P3 | 25% | P2 有候选，带外控制台可用，另获明确授权 | 先核对出口绑定和队列重建，再独立验证临时 HTB、定时恢复、SSH 中断与重启等场景 | 0% |
 | P4 | 20% | P3，另行批准长时方案 | 同一视频源、设备与清晰度，基线和试验各做两轮且每轮至少 300 秒，对照网页及聊天。无可重复收益则保持原配置 | 0% |
 
-当前加权 10%。已收到部分实机只读信息，尚无调优或终端对照结果。不要合并、发布、替换在用工具箱或开启持久化整形。当前稳定发布为 v1.9.1。检查时 main 位于 `efd7b26dba402e63808e95b80277464905848697`，PR #2 有合并冲突。本次仅保存独立试用脚本与验证材料，未解决合并冲突。
+当前加权 10%。已收到部分实机信息和旧版基础调优回读，尚无终端对照结果。不要合并、发布、替换在用工具箱或开启持久化整形。当前稳定发布为 v1.9.1。检查时 main 位于 `efd7b26dba402e63808e95b80277464905848697`，PR #2 有合并冲突。本次仅更新独立基础调优脚本与验证材料，未解决合并冲突。
 
-### 简化试用与交接（2026-12-27）
+### 取消基础调优的定时恢复（2026-12-27）
 
-基准为 `631ce20ea6d38348f21cd11de9d35989c9a54344`。仍使用上表及同一 Draft PR。用户优先选择一键基础调整，暂停 P2 至 P4。P1 收到首份只读回传，已确认套餐、双栈参考出口一致、BBR 已启用、默认队列 fq、实际根队列 fq_codel、系统服务在运行，缺少完整依赖清单，带外救援能力未确认。未执行公网测速、队列改写或客户端对照。P1 未通过，按全阶段验收计分规则仍为 0%，加权保持 10%。
+基准 `0d60872f7590992227596e334d6f8a9dfeaf9a92`，仍在原分支和草稿 PR #2，沿用原阶段权重。P0 已通过，P1 实机摘要缺少依赖清单，带外救援控制台未确认，P2 至 P4 暂停。原计划加权仍为 10%。本次只移除基础 TCP 缓冲调整的 30 分钟定时恢复，保留 HTB 试验的安全回滚。
 
-独立试用入口为 `scripts/tcp-basic.sh`，目标是已开 BBR 的 Debian 12 / systemd 机器。沿用内核 TCP 自动调节及 TuneD 的 network-throughput 预设中的 16 MiB 上限，参考上游配置 blob `eeeb17428d08d0220c80c21dfed5ba3d51ba8f8f`。只提高低于此值的 tcp_rmem / tcp_wmem 第三项。整机生效，可能增加并发连接的内存需求，收益取决于链路时延和原有瓶颈。128 MiB 可用内存是本次保守试用门槛，不能保证所有负载下都有足够内存。未采用整套 TuneD 或 tcpfit 参数，未改变默认值、BBR、队列、路由、端口、防火墙或服务配置。
-
-- 用户粘贴运行才会写入运行时参数。先注册 30 分钟 systemd 定时器，核对后再写入和回读。失败时立即尝试恢复。定时器只恢复仍等于试用值的项目，若第三方更改参数，保留其更改并报告冲突。重启后按系统本来的持久配置加载。无安装、自动更新、外网探测或自动永久化。
-- 若需提前结束且定时器仍处于活动状态，可运行 `systemctl start vps-tcp-buffer-restore.service && systemctl stop vps-tcp-buffer-restore.timer`。操作只针对该脚本的临时单元。
-- 沙盒中使用无网卡 QEMU 虚拟机，Debian 12 组件、6.1.0-50-cloud-amd64 内核及 systemd 252。原脚本完成临时写入、回读、重复执行及提前恢复。另将副本的 30 分钟缩到 6 秒，验证定时恢复、保留更高上限、无须更改时跳过以及保留外部修改。冲突用例中定时服务预期返回失败，外部值保留，未冲突的项恢复成功。未在虚拟机中等待完整 30 分钟。
-- `bash tests/tcp-basic-smoke.sh` 在带 Bubblewrap 的 Debian 13 隔离沙盒通过 7 项测试，含第二项写入失败、定时器不可用或未就绪、无效输入、低内存、重复及正常路径。Bash、ShellCheck、Gitleaks 已核对本次交付。未新增工作流或手动触发 CI。真实 VPS 尚未执行试用，性能收益未知。下一步仅在用户选择运行后核对状态及实际播放体验，不据此宣称 Dev8 通过实机验收。
+- 旧脚本已在一台 VPS 回读接收和发送上限，分别从 6 MiB 和 4 MiB 变成 16 MiB。旧脚本结束时启动了恢复定时器。没有测量体验收益。
+- `scripts/cancel-tcp-restore.sh` 只处理名称和目标匹配的旧版临时定时器。它不启动恢复服务，也不写 sysctl。取消后核对两个单元的状态，再显示实际缓冲上限。若已到期，保留现值。看到 BLOCKED 时核对状态，不能据此声称取消成功。若旧恢复服务已经执行，不强制中断它。
+- `scripts/tcp-basic.sh` 是独立的运行时调整。仅将低于 16 MiB 的 TCP 自动收发缓冲上限提高到该值，沿用 TuneD 的 network-throughput 参考值。维持原来的可用内存保护，会检查旧版定时器，发现仍活动时停止。先把变更前的值以 0600 权限保存到 `/run/vps-tcp-buffer-basic.saved`，再写入、回读。保留异常回退，不创建定时器，也不写入开机配置。仅对本版本保存的快照，可用 `bash scripts/tcp-basic.sh --restore` 手动恢复本次启动内的设置，保留外部改动。取消旧定时器不会为旧试用生成新版快照。
+- 沙盒验证使用 Debian 12 组件、6.1.0-50-cloud-amd64、systemd 252 及无网卡 QEMU。测试过原 30 分钟定时器的取消、重复取消、未创建、保留无关定时器、已到期。另将旧版测试副本缩短到 6 秒，取消后等过触发时间，两个值仍为 16 MiB。新版不创建定时器，已验证重复调用、手动恢复、保留更高上限以及外部更改。
+- `bash tests/tcp-basic-smoke.sh` 在 Bubblewrap 隔离沙盒通过 14 项检查，含写入失败回退、旧版定时器、身份不符、服务正执行和取消失败。Bash 语法、ShellCheck 和 Gitleaks 检查覆盖本次交付。没有更改工作流、主脚本或正式版，没有手动触发 CI。
+- 下一步仅核对 VPS 返回的 `TIMER=OFF` 和实时上限。在收到结果前，不认定真实 VPS 上已取消，不自动重设已恢复的值，也不进行测速、持久化或部署。
 
 ### P1 只读采集方法
 
