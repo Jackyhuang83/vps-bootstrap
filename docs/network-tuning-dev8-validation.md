@@ -1,6 +1,6 @@
 # Dev8 network tuning validation
 
-Status: NOT validated on a real VPS or real streaming/chat clients.
+Status: first read-only VPS inventory received. Live tuning and actual client results are unverified.
 The application at the Dev8 baseline is untouched. No persistent HTB installation exists.
 
 ## 首轮实机验收和交接（2026-12-27）
@@ -15,9 +15,20 @@ The application at the Dev8 baseline is untouched. No persistent HTB installatio
 | P3 | 25% | P2 有候选，带外控制台可用，另获明确授权 | 先核对出口绑定和队列重建，再独立验证临时 HTB、定时恢复、SSH 中断与重启等场景 | 0% |
 | P4 | 20% | P3，另行批准长时方案 | 同一视频源、设备与清晰度，基线和试验各做两轮且每轮至少 300 秒，对照网页及聊天。无可重复收益则保持原配置 | 0% |
 
-当前加权 10%。尚无真实 VPS / 终端结果。不要合并、发布、替换在用工具箱或开启持久化整形。当前稳定发布为 v1.9.1。检查时 main 位于 `efd7b26dba402e63808e95b80277464905848697`，PR #2 有合并冲突。本次仅保存独立的验证材料，不解决合并冲突。
+当前加权 10%。已收到部分实机只读信息，尚无调优或终端对照结果。不要合并、发布、替换在用工具箱或开启持久化整形。当前稳定发布为 v1.9.1。检查时 main 位于 `efd7b26dba402e63808e95b80277464905848697`，PR #2 有合并冲突。本次仅保存独立试用脚本与验证材料，未解决合并冲突。
 
-### 下一步为 P1 只读采集
+### 简化试用与交接（2026-12-27）
+
+基准为 `631ce20ea6d38348f21cd11de9d35989c9a54344`。仍使用上表及同一 Draft PR。用户优先选择一键基础调整，暂停 P2 至 P4。P1 收到首份只读回传，已确认套餐、双栈参考出口一致、BBR 已启用、默认队列 fq、实际根队列 fq_codel、系统服务在运行，缺少完整依赖清单，带外救援能力未确认。未执行公网测速、队列改写或客户端对照。P1 未通过，按全阶段验收计分规则仍为 0%，加权保持 10%。
+
+独立试用入口为 `scripts/tcp-basic.sh`，目标是已开 BBR 的 Debian 12 / systemd 机器。沿用内核 TCP 自动调节及 TuneD 的 network-throughput 预设中的 16 MiB 上限，参考上游配置 blob `eeeb17428d08d0220c80c21dfed5ba3d51ba8f8f`。只提高低于此值的 tcp_rmem / tcp_wmem 第三项。整机生效，可能增加并发连接的内存需求，收益取决于链路时延和原有瓶颈。128 MiB 可用内存是本次保守试用门槛，不能保证所有负载下都有足够内存。未采用整套 TuneD 或 tcpfit 参数，未改变默认值、BBR、队列、路由、端口、防火墙或服务配置。
+
+- 用户粘贴运行才会写入运行时参数。先注册 30 分钟 systemd 定时器，核对后再写入和回读。失败时立即尝试恢复。定时器只恢复仍等于试用值的项目，若第三方更改参数，保留其更改并报告冲突。重启后按系统本来的持久配置加载。无安装、自动更新、外网探测或自动永久化。
+- 若需提前结束且定时器仍处于活动状态，可运行 `systemctl start vps-tcp-buffer-restore.service && systemctl stop vps-tcp-buffer-restore.timer`。操作只针对该脚本的临时单元。
+- 沙盒中使用无网卡 QEMU 虚拟机，Debian 12 组件、6.1.0-50-cloud-amd64 内核及 systemd 252。原脚本完成临时写入、回读、重复执行及提前恢复。另将副本的 30 分钟缩到 6 秒，验证定时恢复、保留更高上限、无须更改时跳过以及保留外部修改。冲突用例中定时服务预期返回失败，外部值保留，未冲突的项恢复成功。未在虚拟机中等待完整 30 分钟。
+- `bash tests/tcp-basic-smoke.sh` 在带 Bubblewrap 的 Debian 13 隔离沙盒通过 7 项测试，含第二项写入失败、定时器不可用或未就绪、无效输入、低内存、重复及正常路径。Bash、ShellCheck、Gitleaks 已核对本次交付。未新增工作流或手动触发 CI。真实 VPS 尚未执行试用，性能收益未知。下一步仅在用户选择运行后核对状态及实际播放体验，不据此宣称 Dev8 通过实机验收。
+
+### P1 只读采集方法
 
 在已授权测试机上粘贴 `tests/network-dev8-field-preflight.sh` 的完整内容。它可脱离仓库运行，无需 GitHub 凭据、安装、写配置或上传日志。只返回 `DEV8_BEGIN` 至 `DEV8_END` 的摘要。不要复制终端提示符、地址、凭据和原始路由。服务器带宽必须按套餐确认，不能从网卡协商速率推断。带外控制台由操作者独立确认。
 
