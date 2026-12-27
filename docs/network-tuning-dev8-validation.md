@@ -1,7 +1,37 @@
 # Dev8 network tuning validation
 
 Status: NOT validated on a real VPS or real streaming/chat clients.
-Stable v1.9.0 is untouched. No persistent HTB installation exists.
+The application at the Dev8 baseline is untouched. No persistent HTB installation exists.
+
+## 首轮实机验收和交接（2026-12-27）
+
+测试基准为 `4a586bdc1b0ef61a72881cb0732e0b983afc2c37`，开发分支为 `feature/v1.10.0-network-tuning`。本轮沿用 Draft PR #2，权重 100%，新增 PR 0。下列进度只统计本次验收。阶段内通过全部门槛后才计分。
+
+| 阶段 | 权重 | 依赖 | 交付与通过条件 | 已验收 |
+| --- | ---: | --- | --- | ---: |
+| P0 | 10% | Dev8 | 固定基准，核查旧 CI，现场只读脚本通过语法、隔离场景及敏感信息检查 | 100% |
+| P1 | 20% | P0 | 从测试 VPS 取得脱敏摘要，确认真实带宽、带外救援能力、路由出口、队列、依赖和服务基线 | 0% |
+| P2 | 25% | P1 | 在可丢弃的测试 VPS 上验证隔离 veth 回滚，确认可信 iperf3 对端及流量预算后采集 3 档各两轮证据，交给原候选评估器 | 0% |
+| P3 | 25% | P2 有候选，带外控制台可用，另获明确授权 | 先核对出口绑定和队列重建，再独立验证临时 HTB、定时恢复、SSH 中断与重启等场景 | 0% |
+| P4 | 20% | P3，另行批准长时方案 | 同一视频源、设备与清晰度，基线和试验各做两轮且每轮至少 300 秒，对照网页及聊天。无可重复收益则保持原配置 | 0% |
+
+当前加权 10%。尚无真实 VPS / 终端结果。不要合并、发布、替换在用工具箱或开启持久化整形。当前稳定发布为 v1.9.1。检查时 main 位于 `efd7b26dba402e63808e95b80277464905848697`，PR #2 有合并冲突。本次仅保存独立的验证材料，不解决合并冲突。
+
+### 下一步为 P1 只读采集
+
+在已授权测试机上粘贴 `tests/network-dev8-field-preflight.sh` 的完整内容。它可脱离仓库运行，无需 GitHub 凭据、安装、写配置或上传日志。只返回 `DEV8_BEGIN` 至 `DEV8_END` 的摘要。不要复制终端提示符、地址、凭据和原始路由。服务器带宽必须按套餐确认，不能从网卡协商速率推断。带外控制台由操作者独立确认。
+
+- 直接复用 Dev8 的 `network_tuning_get_iface`、`network_tuning_probe_iface_guard`、`network_tuning_qdisc_audit`，测试时逐一比对函数正文。A / B 仅在同一次输出中标识不同出口。PREFIX 是第一个全局地址的前缀长度，DEFAULTS 统计主路由表默认路由。路由查询无法证明公网、代理或客户端可达。服务状态只查询已知的 systemd 单元。
+- `COLLECT=OK` 表示至少查询到一个出口，已观察到的出口均读到根队列并完成查询。另一地址族、依赖项和策略判断须分别核对。`COLLECT=BLOCKED` 时检查缺项和查询错误。`GUARD=ok` 仅覆盖网卡类型与计数器初筛。`AUDIT=inspect_only` 仅供观察，`blocked` 保留保护。任何输出都不授权真实整形。
+- 只读脚本独立展示根队列名称，兼容 root 位于行末。Dev8 原审核器保留其严格匹配，可能对这种格式报告 unknown。存在现有队列、外部规则、受管理网卡、缺少恢复证据时禁止直接覆盖。
+- 后续阻塞项包括可信测速对端、套餐与流量确认、救援能力、真实独立回滚和长时观测。Dev5 报告只保存套餐与六组样本，未绑定对端、地址族或网卡。Dev7 会重新查询固定目标的路由。在实网写入前必须独立解决并核对出口一致性。60 秒试验不满足 300 秒观察时长。
+
+### P0 验证记录
+
+- 在 Debian 13 沙盒上运行 Bash 语法检查、ShellCheck 0.10.0（含粘贴块内部），并由 `bash tests/network-dev8-field-smoke.sh` 使用 Bubblewrap 和模拟命令完成 20 项测试。覆盖单栈、双栈同出口与不同出口、隧道、外部队列、工具缺失、查询失败、OpenRC 及脱敏。测试根目录里没有真实网络管理工具。真实沙盒受限时预检返回 BLOCKED。
+- Dev1 至 Dev8 的 8 个 smoke 脚本通过。Dev7 所需的 loopback ifindex 使用隔离模拟文件。当前沙盒没有真实网卡的 netlink 权限，veth 集成未在本地通过。
+- 基准提交的既有 GitHub CI、ShellCheck 和 Alpine 均为 success。CI run 38031928851 的 job 114154505654 中，临时 veth 的直接回滚、外部配置保护和进程终止后的恢复均有 PASS。旧 CI 没有验证本次新增脚本。P0 未手动触发 Actions，无新增 Runner 或付费服务。实际计费未查询。
+- Gitleaks 8.30.1 扫描本次交付，无命中。另扫原脚本发现两条旧告警，均核对为上游 Xray v26.3.27 对应平台发布包的公开 SHA-256，未更改扫描规则。没有保存真实主机日志、地址或凭据。
 
 ## Kernel integration (automated)
 
