@@ -22,37 +22,97 @@ fi
 brief=$'Protocol version: TLSv1.3\nTemp Key: X25519\nALPN protocol: h2\nVerification: OK'
 reality_sni_tls_ok "$brief" || { echo 'FAIL: supported alternate OpenSSL output rejected'; exit 1; }
 
-# No real network requests; deterministic local ranking tests.
+# Source the embedded standard-library adapter for fixture-only verification.
+if command -v python3 >/dev/null 2>&1; then
+    python3 - <<'PYTEST'
+import pathlib
+import ipaddress as ip
+from unittest.mock import patch
+
+source = pathlib.Path("ss2022.sh").read_text().split("<<'REALITY_SCREEN_PY'\n", 1)[1].split("\nREALITY_SCREEN_PY", 1)[0]
+ns = {"__name__": "fixture"}
+exec(compile(source, "<reality-screen>", "exec"), ns)
+a = ip.ip_address
+n = ip.ip_network
+feeds = {"Cloudflare": [n("104.16.0.0/13"), n("2606:4700::/32")],
+         "Fastly": [n("151.101.0.0/16"), n("2a04:4e42::/32")],
+         "CloudFront": [n("13.32.0.0/15"), n("2600:9000::/28")]}
+risk = ns["risk"]
+assert risk({a("104.16.1.1")}, feeds) == "CDN:Cloudflare"
+assert risk({a("2606:4700::1"), a("8.8.8.8")}, feeds) == "CDN:Cloudflare"
+assert risk({a("151.101.1.1")}, feeds) == "CDN:Fastly"
+assert risk({a("2a04:4e42::1")}, feeds) == "CDN:Fastly"
+assert risk({a("13.32.0.1"), a("2600:9000::1")}, feeds) == "CDN:CloudFront"
+assert risk({a("104.24.0.0")}, feeds) == "CLEAR"
+assert risk({a("8.8.8.8")}, dict(feeds, Fastly=None)) == "UNKNOWN"
+assert risk({a("104.16.1.1")}, dict(feeds, Fastly=None)) == "CDN:Cloudflare"
+assert risk(set(), feeds) == "UNKNOWN"
+assert ns["asn_status"]({a("8.8.8.8")}, {a("8.8.8.8"): {123}}, {4: 123}) == "SAME"
+assert ns["asn_status"]({a("8.8.8.8")}, {a("8.8.8.8"): {123, 456}}, {4: 123}) == "DIFFERENT"
+assert ns["asn_status"]({a("8.8.8.8"), a("2001:4860::1")}, {a("8.8.8.8"): {123}}, {4: 123}) == "ASN_UNKNOWN"
+with patch.dict(ns, get_json=lambda *args: {"success": True, "result": {"ipv4_cidrs": ["104.16.0.0/13"], "ipv6_cidrs": ["2606:4700::/32"]}}):
+    assert ns["feed"]("Cloudflare") == feeds["Cloudflare"]
+with patch.dict(ns, get_json=lambda *args: {"addresses": ["151.101.0.0/16"], "ipv6_addresses": ["2a04:4e42::/32"]}):
+    assert ns["feed"]("Fastly") == feeds["Fastly"]
+with patch.dict(ns, get_json=lambda *args: {"prefixes": [{"service": "CLOUDFRONT", "ip_prefix": "13.32.0.0/15"}, {"service":"EC2", "ip_prefix":"8.8.8.0/24"}], "ipv6_prefixes": [{"service":"CLOUDFRONT","ipv6_prefix":"2600:9000::/28"}]}):
+    assert ns["feed"]("CloudFront") == feeds["CloudFront"]
+with patch.dict(ns, get_json=lambda *args: {"addresses": ["151.101.0.0/16"], "ipv6_addresses": []}):
+    assert ns["feed"]("Fastly") is None
+with patch.dict(ns, get_json=lambda *args: {"ip":"8.8.8.8", "org":"AS123 Fixture"}):
+    assert ns["self_asn"]("-4", {a("8.8.8.8")}) == (4, 123)
+    assert ns["self_asn"]("-4", {a("8.8.4.4")}) is None
+with patch.dict(ns, get_json=lambda *args: {"status":"ok","data":{"prefix":"8.8.8.0/24","asns":[123]}}):
+    assert ns["origin"](a("8.8.8.8")) == {123}
+    assert ns["origin"](a("8.8.4.4")) == set()
+with patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("127.0.0.1", 443))]):
+    assert ns["resolve"]("fixture.example") == set()
+print("PASS: official feed schemas, IPv4/IPv6 boundaries, mixed DNS, partial feed failure, ASN and local-egress checks")
+PYTEST
+else
+    echo 'FAIL: Python3 required for CDN adapter regression'; exit 1
+fi
+
+# Test deterministic menu ranking with no network calls.
+reality_sni_screen() {
+    for h in "$@"; do
+        case "$h" in
+            addons.mozilla.org) echo "$h|CDN:Cloudflare|ASN_UNKNOWN";;
+            www.python.org) echo "$h|CLEAR|DIFFERENT";;
+            www.arm.com) echo "$h|CLEAR|SAME";;
+            *) echo "$h|UNKNOWN|ASN_UNKNOWN";;
+        esac
+    done
+}
 reality_sni_probe() {
     case "$1" in
-        addons.mozilla.org) REALITY_SNI_PROBE_MS=50;;
+        addons.mozilla.org) echo 'FAIL: known CDN TLS probe invoked' >&2; exit 1;;
         www.python.org) REALITY_SNI_PROBE_MS=12;;
         www.arm.com) REALITY_SNI_PROBE_MS=26;;
+        www.sony.com) REALITY_SNI_PROBE_MS=1;;
         *) return 1;;
     esac
 }
 select_reality_sni "" <<<"1" >/dev/null
-[[ "$REALITY_SELECTED_SNI" == "www.python.org" ]] || {
-    echo "FAIL: fastest valid SNI not selected first"; exit 1
+[[ "$REALITY_SELECTED_SNI" == "www.arm.com" ]] || {
+    echo "FAIL: same-ASN confirmed candidate not ranked first"; exit 1
 }
-select_reality_sni "" <<<"3" >/dev/null
-[[ "$REALITY_SELECTED_SNI" == "addons.mozilla.org" ]] || {
-    echo "FAIL: third ranked SNI index mismatch"; exit 1
+select_reality_sni "" <<<"2" >/dev/null
+[[ "$REALITY_SELECTED_SNI" == "www.python.org" ]]
+select_reality_sni "" <<< $'3\ny' >/dev/null
+[[ "$REALITY_SELECTED_SNI" == "www.sony.com" ]]
+select_reality_sni "" <<< $'3\nn\n0' >/dev/null && {
+    echo 'FAIL: unverified candidate accepted without confirmation'; exit 1
 }
 select_reality_sni "existing.example.org" <<<"1" >/dev/null
-[[ "$REALITY_SELECTED_SNI" == "existing.example.org" ]] || {
-    echo 'FAIL: current SNI option changed'; exit 1
-}
+[[ "$REALITY_SELECTED_SNI" == "existing.example.org" ]]
 select_reality_sni "" <<<"0" >/dev/null && {
     echo 'FAIL: cancellation accepted'; exit 1
 }
-# No valid TLS targets must not be called verified.
+# All failures: no fabricated five-domain fallback.
 reality_sni_probe() { return 1; }
 fallback=$(select_reality_sni "" <<<"0" || true)
-[[ "$fallback" == *"未验证"* ]] || {
-    echo 'FAIL: no compliant targets not labeled unverified'; exit 1
-}
-echo 'PASS: Reality SNI output parser, bounded ranking, preservation and fallback'
+[[ "$fallback" == *"不补入未验证站点"* && "$fallback" != *"TLS 基础通过"* ]]
+echo 'PASS: Reality SNI output parser, known CDN exclusion, same-ASN ranking, unknown confirmation and no fabricated fallback'
 
 # Native fallback protection: isolated JSON/transaction tests. No real core or service calls.
 fixture=$(mktemp -d)

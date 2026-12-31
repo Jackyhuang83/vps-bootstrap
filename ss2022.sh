@@ -730,7 +730,7 @@
 # [01] 常量与路径
 # v1.9.2-dev2:
 #   - Reality 回落滥用防护候选：原生双向各 1 KiB/s，可选启用/关闭，不改变节点身份或分流。
-#   - TLS 候选补充共享 CDN / ASN 风险说明；尚待真实 Xray 与 VPS 验收。
+#   - SNI 候选复用社区名单、官方 CDN 网段识别与同 ASN 优先；尚待真实 Xray 与 VPS 验收。
 SCRIPT_VERSION="v1.9.2-dev2"
 # ----------------------------- 脚本自更新 --------------------------------------
 SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/ss2022.sh"
@@ -3678,7 +3678,7 @@ update_shadowtls() {
 
 
 # Reality SNI: curated, bounded public HTTPS candidate pool.
-# No ASN dependency, IP-range scans, third-party script execution, or service changes here.
+# Bounded public candidate checks; no IP-range scans, downloaded scripts, or service changes.
 # The selected host must be the same for REALITY target, serverNames, and client SNI.
 reality_sni_tls_ok() {
     local report="${1:-}"
@@ -3706,19 +3706,178 @@ reality_sni_probe() {
     return 0
 }
 
-select_reality_sni() {
-    local current="${1:-}" choice="" selected="" offset=0 custom=0 i=0 row="" ms="" host="" idx="" status="已验证"
-    local -a hosts=(addons.mozilla.org www.python.org cwiki.apache.org www.arm.com www.intel.com www.sony.com www.ana.co.jp www.ntu.edu.sg www.epfl.ch www.cathaypacific.com)
-    local -a names=("Mozilla 扩展" "Python 社区" "Apache 文档" "Arm 官网" "Intel 官网" "Sony 官网" "全日空" "南洋理工大学" "洛桑联邦理工" "国泰航空")
-    local -a passed=() sorted=() choices=() choices_names=() choices_ms=()
-    REALITY_SELECTED_SNI=""
-    if [[ -n "$current" ]]; then offset=1; fi
+# Provider feeds are authoritative for their own networks only, not a universal CDN database.
+# Python stdlib ipaddress does CIDR membership; no custom IPv6 math, scanner, key or service.
+reality_sni_screen() {
+    command -v python3 >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 1
+    timeout 35 python3 - "$@" <<'REALITY_SCREEN_PY'
+import concurrent.futures as futures
+import ipaddress
+import json
+import re
+import socket
+import subprocess
+import sys
 
+FEEDS = {
+    "Cloudflare": "https://api.cloudflare.com/client/v4/ips",
+    "Fastly": "https://api.fastly.com/public-ip-list",
+    "CloudFront": "https://ip-ranges.amazonaws.com/ip-ranges.json",
+}
+
+def get_json(url, family=""):
+    cmd = ["curl", "--noproxy", "*", "--proto", "=https", "--connect-timeout", "3",
+           "--max-time", "5", "--max-filesize", "8388608", "-fsS"]
+    if family:
+        cmd.append(family)
+    result = subprocess.run(cmd + [url], capture_output=True, check=True, timeout=6)
+    return json.loads(result.stdout)
+
+def feed(name):
+    try:
+        data = get_json(FEEDS[name])
+        if name == "Cloudflare":
+            if data["success"] is not True:
+                return None
+            v4, v6 = data["result"]["ipv4_cidrs"], data["result"]["ipv6_cidrs"]
+        elif name == "Fastly":
+            v4, v6 = data["addresses"], data["ipv6_addresses"]
+        else:
+            v4 = [p["ip_prefix"] for p in data["prefixes"] if p["service"] == "CLOUDFRONT"]
+            v6 = [p["ipv6_prefix"] for p in data["ipv6_prefixes"] if p["service"] == "CLOUDFRONT"]
+        nets = [ipaddress.ip_network(p, strict=True) for p in v4 + v6]
+        if not v4 or not v6 or not all(n.is_global for n in nets):
+            return None
+        if not all(n.version == 4 for n in nets[:len(v4)]) or not all(n.version == 6 for n in nets[len(v4):]):
+            return None
+        return nets
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+def resolve(host):
+    try:
+        ips = {ipaddress.ip_address(addr[0]) for _, _, _, _, addr in
+               socket.getaddrinfo(host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)}
+        if not ips or any(not a.is_global or a.is_multicast for a in ips):
+            return set()
+        return ips
+    except (OSError, ValueError):
+        return set()
+
+def local_public():
+    try:
+        result = subprocess.run(["ip", "-j", "address", "show", "scope", "global"],
+                                capture_output=True, check=True, timeout=3)
+        return {ipaddress.ip_address(a["local"]) for i in json.loads(result.stdout)
+                for a in i["addr_info"] if a["scope"] == "global"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return set()
+
+def self_asn(family, local_ips):
+    # Public IPinfo self endpoint, no VPS address in query; verify apparent egress is locally assigned.
+    try:
+        d = get_json("https://ipinfo.io/json", family)
+        addr = ipaddress.ip_address(d["ip"])
+        match = re.match(r"^AS([1-9][0-9]*)\b", d["org"])
+        if addr in local_ips and addr.is_global and match:
+            return addr.version, int(match.group(1))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return None
+
+def origin(ip):
+    try:
+        d = get_json("https://stat.ripe.net/data/network-info/data.json?resource=" + str(ip))
+        data = d["data"]
+        if d.get("status") != "ok" or ip not in ipaddress.ip_network(data["prefix"]):
+            return set()
+        return {int(a) for a in data["asns"] if str(a).isdigit() and int(a) > 0}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return set()
+
+def risk(ips, feeds):
+    hits = [name for name, nets in feeds.items() if nets and
+            any(a.version == n.version and a in n for a in ips for n in nets)]
+    if hits:
+        return "CDN:" + ",".join(hits)
+    if not ips or any(nets is None for nets in feeds.values()):
+        return "UNKNOWN"
+    return "CLEAR"
+
+def asn_status(ips, origins, local):
+    # Only call it same when every resolved address has exactly the matching local ASN for its family.
+    if not ips or any(not origins.get(ip) or ip.version not in local for ip in ips):
+        return "ASN_UNKNOWN"
+    if all(origins[ip] == {local[ip.version]} for ip in ips):
+        return "SAME"
+    return "DIFFERENT"
+
+def main(hosts):
+    # Bounded DNS/HTTPS work; no scans of IP subnets. Only public candidate IPs enter RIPEstat queries.
+    hosts = list(dict.fromkeys(hosts))[:12]
+    with futures.ThreadPoolExecutor(max_workers=6) as pool:
+        feed_jobs = {name: pool.submit(feed, name) for name in FEEDS}
+        ip_jobs = {h: pool.submit(resolve, h) for h in hosts}
+        local_ips = local_public()
+        self_jobs = [pool.submit(self_asn, family, local_ips) for family in ("-4", "-6")] if local_ips else []
+        feeds = {n: job.result() for n, job in feed_jobs.items()}
+        resolved = {h: job.result() for h, job in ip_jobs.items()}
+        local = dict(x for job in self_jobs if (x := job.result()) is not None)
+        risks = {h: risk(ips, feeds) for h, ips in resolved.items()}
+        # RIPEstat is optional prioritization, not a prerequisite for the provider feed check.
+        # Bound lookups to 12 addresses total. Larger DNS sets remain ASN_UNKNOWN.
+        ips_to_check = sorted({a for h, ips in resolved.items() if risks[h] == "CLEAR"
+                               for a in ips if a.version in local and a not in local_ips},
+                              key=lambda a: (a.version, int(a)))[:12]
+        origins = dict(zip(ips_to_check, pool.map(origin, ips_to_check)))
+        for host in hosts:
+            print("|".join((host, risks[host], asn_status(resolved[host], origins, local))), flush=True)
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
+REALITY_SCREEN_PY
+}
+
+reality_sni_risk_label() {
+    case "$1" in
+        CDN:*) printf '已知共享 CDN: %s' "${1#CDN:}" ;;
+        CLEAR) printf '三家 CDN 官方网段未命中（非全部 CDN）' ;;
+        *) printf 'CDN 状态未核实' ;;
+    esac
+}
+
+select_reality_sni() {
+    local current="${1:-}" choice="" selected="" offset=0 custom=0 i=0 row="" ms="" host="" idx="" risk="" asn="" rank="" answer="" default_choice=0
+    # Fixed source snapshots: chnnic/Reality-SNI-Check@6508c6262187a99622664cc6c0e86b13b04704de
+    # and meower1/Reality-SNI-finder@161afb3fd468e818257c3e3a34d690d517b353b7 (cwiki.apache.org).
+    # Candidate names are NOT a claim of stability, non-CDN hosting, or compatibility.
+    local -a hosts=(addons.mozilla.org www.python.org cwiki.apache.org www.arm.com www.intel.com www.sony.com www.ana.co.jp www.nus.edu.sg www.ethz.ch www.cathaypacific.com)
+    local -a passed=() sorted=() choices=() choices_ms=() choices_risk=() choices_asn=() screened=("${hosts[@]}")
+    local -A risks=() asns=()
+    REALITY_SELECTED_SNI=""
+    if [[ -n "$current" ]]; then offset=1; screened+=("$current"); fi
+
+    echo ">> 核对社区候选的 DNS / Cloudflare、Fastly、CloudFront 官方网段 / ASN..."
+    echo "[说明] HTTPS 查询公开数据源，IPinfo 自查询仅使用请求出口；不上传本机地址参数或节点凭据。"
+    while IFS='|' read -r host risk asn; do
+        [[ "$host" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ && "$risk" =~ ^(CLEAR|UNKNOWN|CDN:[A-Za-z,]+)$ && "$asn" =~ ^(SAME|DIFFERENT|ASN_UNKNOWN)$ ]] || continue
+        risks["$host"]="$risk"; asns["$host"]="$asn"
+    done < <(reality_sni_screen "${screened[@]}" 2>/dev/null || true)
     if command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
-        echo ">> 当前 VPS：检查 10 个公开 HTTPS 候选（每个最长 4 秒，不扫描 IP 网段）..."
+        echo ">> 检查最多 10 个公开 HTTPS 候选（每个最长 4 秒，不扫描 IP 网段）..."
         for ((i=0; i<${#hosts[@]}; i++)); do
-            if reality_sni_probe "${hosts[i]}"; then
-                passed+=("${REALITY_SNI_PROBE_MS}|${i}")
+            host="${hosts[i]}"; risk="${risks[$host]:-UNKNOWN}"; asn="${asns[$host]:-ASN_UNKNOWN}"
+            if [[ "$risk" == CDN:* ]]; then
+                printf '  排除 %s：%s\n' "$host" "$(reality_sni_risk_label "$risk")"
+                continue
+            fi
+            if reality_sni_probe "$host"; then
+                rank=2
+                if [[ "$risk" == CLEAR ]]; then
+                    rank=1
+                    [[ "$asn" == SAME ]] && rank=0
+                fi
+                passed+=("$rank|${REALITY_SNI_PROBE_MS}|$i")
             fi
         done
     else
@@ -3726,59 +3885,61 @@ select_reality_sni() {
     fi
 
     if (( ${#passed[@]} > 0 )); then
-        mapfile -t sorted < <(printf '%s\n' "${passed[@]}" | LC_ALL=C sort -t'|' -k1,1n -k2,2n)
+        mapfile -t sorted < <(printf '%s\n' "${passed[@]}" | LC_ALL=C sort -t'|' -k1,1n -k2,2n -k3,3n)
         for row in "${sorted[@]:0:5}"; do
-            ms="${row%%|*}"
-            idx="${row#*|}"
-            choices+=("${hosts[idx]}")
-            choices_names+=("${names[idx]}")
-            choices_ms+=("$ms")
+            rank="${row%%|*}"; row="${row#*|}"; ms="${row%%|*}"; idx="${row#*|}"
+            host="${hosts[idx]}"
+            choices+=("$host"); choices_ms+=("$ms")
+            choices_risk+=("${risks[$host]:-UNKNOWN}"); choices_asn+=("${asns[$host]:-ASN_UNKNOWN}")
         done
+        [[ "${choices_risk[0]}" == CLEAR ]] && default_choice=1
     else
-        # A network outage or missing CA store must not silently label an untested host as compatible.
-        status="未验证"
-        choices=("${hosts[@]:0:5}")
-        choices_names=("${names[@]:0:5}")
-        echo "[提示] 当前 VPS 未筛出 TLS 全通过的候选；下列五项仅供备用，不能保证可用。"
+        echo "[提示] 无满足 TLS 且未命中已知 CDN 的候选；不补入未验证站点。"
     fi
-
-    custom=$(($offset+${#choices[@]}+1))
+    (( offset == 1 )) && default_choice=1
+    custom=$((offset+${#choices[@]}+1))
     while true; do
         echo "请选择 Reality SNI（TLS 1.3 / h2 / X25519 / 证书）："
-        echo "[风险] TLS 通过仅表示握手兼容，不证明目标是非共享 CDN 或同 ASN。"
-        echo "[建议] 经核实优先选择同 ASN、非共享大型 CDN 的目标；不能确认时可选回落防护。"
-        echo "[提示] 工具箱不向第三方提交本机 IP，也不将延迟作为安全证明。"
+        echo "[说明] 已知 CDN 排除，同 ASN 优先；网段未命中不等于无 CDN。DNS 变动需复测。"
+        echo "[隐私] 仅查询公开目标 IP ASN；本机出口 ASN 通过 IPinfo 自查询且本机地址一致才用于排序。"
         if (( offset == 1 )); then
-            echo "  1. 保持当前 SNI: $current"
+            printf '  1. 保持当前 SNI: %s（%s）\n' "$current" "$(reality_sni_risk_label "${risks[$current]:-UNKNOWN}")"
         fi
         for ((i=0; i<${#choices[@]}; i++)); do
-            if [[ "$status" == "已验证" ]]; then
-                printf '  %d. %s（%s，TLS 基础通过，%s ms；CDN/ASN 未核实）\n' "$((i+offset+1))" "${choices[i]}" "${choices_names[i]}" "${choices_ms[i]}"
-            else
-                printf '  %d. %s（%s，未验证）\n' "$((i+offset+1))" "${choices[i]}" "${choices_names[i]}"
-            fi
+            asn="${choices_asn[i]}"
+            case "$asn" in SAME) asn="同 ASN";; DIFFERENT) asn="不同或混合 ASN";; *) asn="ASN 未核实";; esac
+            printf '  %d. %s（TLS 基础通过，%s ms；%s；%s）\n' "$((i+offset+1))" "${choices[i]}" "${choices_ms[i]}" "$(reality_sni_risk_label "${choices_risk[i]}")" "$asn"
         done
         printf '  %d. 自定义域名\n' "$custom"
         echo "  0. 取消"
-        read -rp "请选择 [0-$custom，默认 1]: " choice || return 1
-        choice="${choice:-1}"
+        read -rp "请选择 [0-$custom，默认 $default_choice]: " choice || return 1
+        choice="${choice:-$default_choice}"
         [[ "$choice" == "0" ]] && return 1
         if (( offset == 1 )) && [[ "$choice" == "1" ]]; then
             REALITY_SELECTED_SNI="$current"
             return 0
         fi
-        if [[ "$choice" =~ ^[0-9]+$ ]] && (( 10#$choice > offset && 10#$choice < custom )); then
-            selected="${choices[10#$choice-offset-1]}"
+        if [[ "$choice" =~ ^[0-9]{1,2}$ ]] && (( 10#$choice > offset && 10#$choice < custom )); then
+            idx=$((10#$choice-offset-1)); selected="${choices[idx]}"; risk="${choices_risk[idx]}"
         elif [[ "$choice" == "$custom" ]]; then
             read -rp "请输入 Reality SNI 域名（不含协议/端口）: " selected || return 1
             if [[ ! "$selected" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; then
-                echo "请输入正确的域名（不含 https:// 或端口）。"
-                continue
+                echo "请输入正确的域名（不含 https:// 或端口）。"; continue
             fi
-            echo "[说明] 自定义域名未进入上述兼容性排序；需实际客户端验证。"
+            risk=UNKNOWN
+            while IFS='|' read -r host row asn; do
+                [[ "$host" == "$selected" && "$row" =~ ^(CLEAR|UNKNOWN|CDN:[A-Za-z,]+)$ ]] && risk="$row"
+            done < <(reality_sni_screen "$selected" 2>/dev/null || true)
+            if [[ "$risk" != CDN:* ]] && ! reality_sni_probe "$selected"; then
+                echo "[提示] 自定义域名 TLS 基础未通过。"; risk=UNKNOWN
+            fi
         else
-            echo "无效选项，请重新选择。"
-            continue
+            echo "无效选项，请重新选择。"; continue
+        fi
+        if [[ "$risk" != CLEAR ]]; then
+            printf '[警告] %s；不推荐自动选用。\n' "$(reality_sni_risk_label "$risk")"
+            read -rp "仍要使用该域名？[y/N]: " answer || return 1
+            [[ "$answer" =~ ^[Yy]$ ]] || continue
         fi
         REALITY_SELECTED_SNI="$selected"
         return 0
