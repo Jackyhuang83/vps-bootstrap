@@ -729,7 +729,7 @@
 #   - 尚未通过 VPS 真实 DNS 记录更新验收；正式稳定版本维持 v1.9.1。
 # [01] 常量与路径
 # v1.9.2-dev2:
-#   - Reality 回落滥用防护候选：原生均衡/严格/关闭三档，均衡随机参数及可选随机高位端口，不改变既有节点身份或分流。
+#   - Reality 回落滥用防护候选：原生均衡/严格/关闭三档，均衡随机参数、可选随机高位端口及内置验收，不改变既有节点身份或分流。
 #   - SNI 候选复用社区名单、官方 CDN 网段识别与同 ASN 优先；尚待真实 Xray 与 VPS 验收。
 SCRIPT_VERSION="v1.9.2-dev2"
 # ----------------------------- 脚本自更新 --------------------------------------
@@ -4038,6 +4038,7 @@ reality_fallback_options() {
     echo "  1. 均衡防护（推荐，上传 16–32 / 下载 32–64 KiB/s；随机参数）"
     echo "  2. 严格防护（上传、下载各 1 KiB/s；特征明显）"
     echo "  3. 关闭回落防护"
+    [[ "${1:-}" == verify ]] && echo "  4. 一键验收（只读，不重启、不修改节点）"
     echo "  0. 返回"
 }
 
@@ -4077,16 +4078,78 @@ reality_fallback_apply() {
     reality_fallback_status
 }
 
+# Compare non-fallback configuration fields without printing the configuration or its digest.
+reality_fallback_other_fields() {
+    local canonical
+    canonical=$(jq -ceS '.inbounds |= map(if .tag=="vless-reality-in" then
+       .streamSettings.realitySettings |= del(.limitFallbackUpload,.limitFallbackDownload)
+       else . end)' "$XRAY_CONF" 2>/dev/null) || return 1
+    printf '%s' "$canonical" | sha256sum
+}
+
+reality_fallback_verify() {
+    local expected="${1:-}" current mode port pid listeners
+    current=$(reality_fallback_read) || { echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_NO_MANAGED_REALITY"; return 1; }
+    mode=$(reality_fallback_mode_json "$current") || return 1
+    echo "FALLBACK_MODE=$mode"
+    reality_fallback_status_json "$current" || return 1
+    case "$mode" in balanced|strict|off) ;; *) echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_CUSTOM_MODE"; return 1 ;; esac
+    if [[ -n "$expected" && "$mode" != "$expected" ]]; then
+        echo "VPS_CONFIG_ACCEPTANCE=FAIL_MODE_MISMATCH"; return 1
+    fi
+    if [[ ! -x "$XRAY_BIN" ]] || ! service_exists "$XRAY_SERVICE_NAME" || ! service_is_active "$XRAY_SERVICE_NAME"; then
+        echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_SERVICE"; return 1
+    fi
+    if [[ "$mode" != off ]] && ! reality_fallback_supported; then
+        echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_CORE"; return 1
+    fi
+    if ! "$XRAY_BIN" run -test -format json -config "$XRAY_CONF" >/dev/null 2>&1; then
+        echo "VPS_CONFIG_ACCEPTANCE=FAIL_CONFIG"; return 1
+    fi
+    echo "XRAY_CONFIG_TEST=PASS"
+    echo "XRAY_SERVICE=ACTIVE"
+    port=$(get_xray_vless_port) || return 1
+    validate_port_number "$port" || { echo "VPS_CONFIG_ACCEPTANCE=FAIL_PORT"; return 1; }
+    pid=$(service_main_pid "$XRAY_SERVICE_NAME" 2>/dev/null || true)
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || ! listeners=$(ss -H -lntup 2>/dev/null); then
+        echo "VPS_CONFIG_ACCEPTANCE=PARTIAL_LISTENER_UNKNOWN"; return 1
+    fi
+    if ! awk -v p="$port" -v pid="$pid" '
+      $1=="tcp" && $2=="LISTEN" && $5 ~ (":" p "$") && index($0,"pid=" pid ","){ok=1}
+      END{exit !ok}' <<<"$listeners"; then
+        echo "VPS_CONFIG_ACCEPTANCE=FAIL_MANAGED_LISTENER"; return 1
+    fi
+    echo "XRAY_LISTENER=PASS"
+    if reality_random_high_port >/dev/null 2>&1; then
+        echo "RANDOM_PORT_CHECK=PASS_NOT_APPLIED"
+    else
+        echo "RANDOM_PORT_CHECK=UNAVAILABLE_NOT_APPLIED"
+    fi
+    echo "VPS_CONFIG_ACCEPTANCE=PASS"
+    echo "[说明] 仅本机配置/服务/监听验收；仍需原客户端实际连接及流量观察。"
+}
+
 reality_fallback_menu() {
-    local choice confirm action
+    local choice confirm action old_fields new_fields
     reality_fallback_explain
     printf '当前回落防护: '; reality_fallback_status || return 1
-    reality_fallback_options
-    read -rp "请选择 [0-3]: " choice || return 1
-    case "$choice" in 1) action=balanced ;; 2) action=strict ;; 3) action=off ;; *) return 0 ;; esac
+    reality_fallback_options verify
+    read -rp "请选择 [0-4]: " choice || return 1
+    case "$choice" in
+        1) action=balanced ;; 2) action=strict ;; 3) action=off ;;
+        4) reality_fallback_verify; return $? ;;
+        *) return 0 ;;
+    esac
     read -rp "若模式改变将短暂重启本工具箱 Xray，确认继续？[y/N]: " confirm || return 1
     [[ "$confirm" =~ ^[Yy]$ ]] || return 0
-    reality_fallback_apply "$action"
+    old_fields=$(reality_fallback_other_fields) || { echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_CONFIG"; return 1; }
+    reality_fallback_apply "$action" || { echo "VPS_CONFIG_ACCEPTANCE=FAIL_APPLY"; return 1; }
+    new_fields=$(reality_fallback_other_fields) || return 1
+    if [[ "$old_fields" != "$new_fields" ]]; then
+        echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_OTHER_FIELDS_CHANGED"; return 1
+    fi
+    echo "OTHER_FIELDS=UNCHANGED"
+    reality_fallback_verify "$action"
 }
 
 update_vless_reality() {
@@ -15426,6 +15489,17 @@ main() {
 # CI / smoke test can load the function library without entering the interactive UI.
 # Normal users never need to set this variable.
 if [[ "${SS2022_LIB_ONLY:-0}" != "1" ]]; then
-    main
+    case "${1:-}" in
+        --reality-check|--reality-verify)
+            check_root
+            detect_platform || exit 1
+            if [[ "$1" == --reality-check ]]; then
+                reality_fallback_menu
+            else
+                reality_fallback_verify
+            fi
+            ;;
+        *) main ;;
+    esac
 fi
 

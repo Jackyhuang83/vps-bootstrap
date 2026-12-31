@@ -151,6 +151,17 @@ service_restart() {
     return 0
 }
 service_stop() { [[ "$1" == "$XRAY_SERVICE_NAME" ]]; }
+LISTENER=yes
+service_main_pid() { printf '98765\n'; }
+ss() {
+    [[ "$LISTENER" != unknown ]] || return 1
+    if [[ "$LISTENER" == yes ]]; then
+        printf 'tcp LISTEN 0 128 *:%s *:* users:(("fixture",pid=98765,fd=3))\n' "$(get_xray_vless_port)"
+    elif [[ "$LISTENER" == other ]]; then
+        printf 'tcp LISTEN 0 128 *:%s *:* users:(("fixture",pid=98766,fd=3))\n' "$(get_xray_vless_port)"
+    fi
+}
+xray_port_conflict_configured() { [[ "$1" == "$(get_xray_vless_port)" ]]; }
 chown() { :; } # Tests never need root.
 sleep() { :; }
 expect_fail() {
@@ -288,6 +299,28 @@ persisted=$(reality_fallback_read)
 [[ "$(reality_fallback_mode_json "$persisted")" == balanced ]]
 [[ "$(reality_fallback_status)" == "ON (balanced,"* ]]
 [[ "$RESTART_COUNT" == "$((before+1))" ]]
+cp "$XRAY_CONF" "$fixture/verify-before"
+out=$(reality_fallback_menu <<<"4")
+[[ "$out" == *"VPS_CONFIG_ACCEPTANCE=PASS"* && "$out" == *"XRAY_LISTENER=PASS"* ]]
+[[ "$out" != *FIXTURE_UUID* && "$out" != *FIXTURE_KEY* ]]
+cmp -s "$XRAY_CONF" "$fixture/verify-before"
+[[ "$RESTART_COUNT" == "$((before+1))" ]]
+expect_fail reality_fallback_verify strict
+LISTENER=other
+expect_fail reality_fallback_verify balanced
+LISTENER=unknown
+expect_fail reality_fallback_verify balanced
+LISTENER=no
+expect_fail reality_fallback_verify balanced
+LISTENER=yes
+ACTIVE=no
+expect_fail reality_fallback_verify balanced
+ACTIVE=yes
+export FAKE_XRAY_TEST=bad
+expect_fail reality_fallback_verify balanced
+export FAKE_XRAY_TEST=ok
+cmp -s "$XRAY_CONF" "$fixture/verify-before"
+[[ "$RESTART_COUNT" == "$((before+1))" ]]
 cp "$XRAY_CONF" "$fixture/balanced"
 reality_fallback_apply balanced >/dev/null
 cmp -s "$XRAY_CONF" "$fixture/balanced"
@@ -335,7 +368,7 @@ ask_xray_port "fixture" 443 <<< $'r\n23456' >/dev/null
 [[ "$PORT" == 23456 ]]
 ss() { return 1; }
 expect_fail reality_random_high_port
-echo 'PASS: balanced bounds, stable saved parameters, explicit mode transitions, rollback, local random port conflict/cancel checks'
+echo 'PASS: balanced bounds, modes, rollback, local port conflicts and read-only VPS acceptance'
 # No transaction artifacts remain after success or successful rollback.
 [[ -z "$(find "$fixture" -maxdepth 1 -name '.config.*' -print)" ]]
 echo "PASS: native Reality balanced / strict / off, identity/routing preservation, core guard, rollback and idempotence"
