@@ -111,15 +111,11 @@ export FAKE_XRAY_VERSION=unknown
 expect_fail reality_fallback_supported
 export FAKE_XRAY_VERSION=26.3.27
 [[ "$(reality_fallback_status)" == OFF ]]
-for _ in {1..10}; do
-    profile=$(reality_fallback_profile)
-    jq -e '
-      .limitFallbackUpload.bytesPerSec >= 32768 and .limitFallbackUpload.bytesPerSec <= 65536
-      and .limitFallbackDownload.bytesPerSec >= 65536 and .limitFallbackDownload.bytesPerSec <= 131072
-      and .limitFallbackUpload.afterBytes >= 524288 and .limitFallbackUpload.afterBytes <= 1048576
-      and .limitFallbackUpload.burstBytesPerSec >= 131072 and .limitFallbackUpload.burstBytesPerSec <= 262144
-    ' <<< "$profile" >/dev/null
-done
+profile=$(reality_fallback_profile)
+jq -e '
+  .limitFallbackUpload == {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}
+  and .limitFallbackDownload == {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}
+' <<< "$profile" >/dev/null
 # Reject unavailable services and user cancellation before any write.
 UNIT=no
 expect_fail reality_fallback_apply on
@@ -196,6 +192,18 @@ FAIL_ACTIVE_ON_RESTART=$((RESTART_COUNT+1))
 out=$(reality_fallback_apply off 2>&1) && { echo 'FAIL: inactive service accepted'; exit 1; }
 [[ "$out" == *ROLLBACK_PASS* && "$out" != *FIXTURE_KEY* && "$out" != *FIXTURE_UUID* ]]
 cmp -s "$XRAY_CONF" "$fixture/concurrent"
+# Existing nodes on a previous non-strict profile must migrate on explicit enable.
+FAIL_ACTIVE_ON_RESTART=0
+jq '.inbounds[0].streamSettings.realitySettings.limitFallbackUpload = {afterBytes:524288,bytesPerSec:32768,burstBytesPerSec:131072} |
+    .inbounds[0].streamSettings.realitySettings.limitFallbackDownload = {afterBytes:524288,bytesPerSec:65536,burstBytesPerSec:131072}' "$fixture/original" > "$XRAY_CONF"
+cp "$XRAY_CONF" "$fixture/legacy-profile"
+before=$RESTART_COUNT
+reality_fallback_apply on >/dev/null
+[[ "$(reality_fallback_read)" == "$profile" ]]
+cmp <(strip_limits "$XRAY_CONF") <(strip_limits "$fixture/legacy-profile")
+[[ "$RESTART_COUNT" == "$((before+1))" ]]
+reality_fallback_apply on >/dev/null
+[[ "$RESTART_COUNT" == "$((before+1))" ]]
 # No transaction artifacts remain after success or successful rollback.
 [[ -z "$(find "$fixture" -maxdepth 1 -name '.config.*' -print)" ]]
-echo "PASS: native Reality fallback opt-in, identity/routing preservation, core guard, rollback and idempotence"
+echo "PASS: native Reality 1 KiB/s strict fallback opt-in, identity/routing preservation, core guard, rollback and idempotence"

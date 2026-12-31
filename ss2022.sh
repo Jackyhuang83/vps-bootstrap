@@ -729,7 +729,7 @@
 #   - 尚未通过 VPS 真实 DNS 记录更新验收；正式稳定版本维持 v1.9.1。
 # [01] 常量与路径
 # v1.9.2-dev2:
-#   - Reality 回落滥用防护候选：原生双向限速，可选启用/关闭，不改变节点身份或分流。
+#   - Reality 回落滥用防护候选：原生双向各 1 KiB/s，可选启用/关闭，不改变节点身份或分流。
 #   - TLS 候选补充共享 CDN / ASN 风险说明；尚待真实 Xray 与 VPS 验收。
 SCRIPT_VERSION="v1.9.2-dev2"
 # ----------------------------- 脚本自更新 --------------------------------------
@@ -3798,16 +3798,12 @@ reality_fallback_supported() {
 }
 
 reality_fallback_profile() {
-    # Per-node randomized bounded values; per-connection token bucket, NOT a global quota.
-    # Explicit opt-in only: upstream warns that fallback throttling creates a fingerprint.
-    local up down threshold burst
-    up=$(( (32 + RANDOM % 33) * 1024 ))
-    down=$(( (64 + RANDOM % 65) * 1024 ))
-    threshold=$(( (512 + RANDOM % 513) * 1024 ))
-    burst=$(( (128 + RANDOM % 129) * 1024 ))
-    jq -cn --argjson up "$up" --argjson down "$down" --argjson threshold "$threshold" --argjson burst "$burst" '{
-        limitFallbackUpload: {afterBytes:$threshold,bytesPerSec:$up,burstBytesPerSec:$burst},
-        limitFallbackDownload: {afterBytes:$threshold,bytesPerSec:$down,burstBytesPerSec:$burst}
+    # User-selected strict mode: exact 1 KiB/s per direction per fallback connection.
+    # No initial unmetered payload allowance; upstream still handles the TLS handshake.
+    # Explicit opt-in only: this low fixed rate creates a detectable protocol feature.
+    jq -cn '{
+        limitFallbackUpload: {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024},
+        limitFallbackDownload: {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}
     }'
 }
 
@@ -3841,7 +3837,7 @@ reality_fallback_status_json() {
 
 reality_fallback_explain() {
     echo "[说明] Xray 原生限速仅针对未通过 Reality 验证的回落连接，不是总流量上限。"
-    echo "[注意] 回落限速可能产生协议特征；上游优先建议同 ASN 的非共享 CDN 目标。"
+    echo "[注意] 1 KiB/s 固定低速可能产生明显的协议特征；上游优先建议同 ASN 的非共享 CDN 目标。"
     echo "[注意] 多连接仍可能累计大量流量；不保证阻止 DDoS 或已认证节点滥用。"
 }
 
@@ -3857,8 +3853,10 @@ reality_fallback_apply() {
     }
     if [[ "$action" == on ]]; then
         reality_fallback_supported || { echo "BLOCKED: 未确认该核心支持原生回落限速，请先检查组件版本。"; return 1; }
-        if [[ "$(reality_fallback_status_json "$current")" == ON* ]]; then echo "PASS: 回落防护已开启，保留原随机参数。"; return 0; fi
         profile=$(reality_fallback_profile) || return 1
+        if jq -e --argjson profile "$profile" '. == $profile' <<<"$current" >/dev/null 2>&1; then
+            echo "PASS: 已启用双向 1 KiB/s 严格回落防护。"; return 0
+        fi
     else
         [[ "$current" != "{}" ]] || { echo "PASS: 回落防护已关闭。"; return 0; }
         profile='{}'
@@ -3881,7 +3879,7 @@ reality_fallback_menu() {
     local choice confirm
     reality_fallback_explain
     printf '当前回落防护: '; reality_fallback_status || return 1
-    echo "  1. 开启回落防护（随机化限速参数）"
+    echo "  1. 开启/调整回落防护（上传、下载各 1 KiB/s）"
     echo "  2. 关闭回落防护"
     echo "  0. 返回"
     read -rp "请选择 [0-2]: " choice || return 1
@@ -4408,7 +4406,7 @@ deploy_vless_reality() {
     select_reality_sni "" || { echo "已取消 Reality SNI 选择。"; return; }
     sni="$REALITY_SELECTED_SNI"
     reality_fallback_explain
-    read -rp "是否为新节点开启回落防护？[y/N]: " fallback_confirm || return
+    read -rp "是否为新节点开启严格回落防护（双向各 1 KiB/s）？[y/N]: " fallback_confirm || return
     if [[ "$fallback_confirm" =~ ^[Yy]$ ]]; then
         reality_fallback_supported || { echo "BLOCKED: 核心版本未确认支持回落限速。"; return 1; }
         fallback_profile=$(reality_fallback_profile) || return 1
