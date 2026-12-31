@@ -3,8 +3,8 @@
 # 项目名称: vps-bootstrap / ss2022.sh
 # 用途    : VPS 代理协议、服务端分流、Realm 端口转发的一体化管理脚本
 # 快捷命令: ss2022（proxy 仅在路径未被其它程序占用时创建）
-# 当前版本: v1.9.2-dev1
-# Reality SNI：从 10 个可信候选有限探测，优先显示最多 5 个 TLS 合规目标；不扫描公网，不依赖 ASN。
+# 当前版本: v1.9.2-dev2
+# Reality SNI：TLS 基础兼容不等于 CDN 安全；可选 Xray 原生回落限速，不扫描公网。
 # Surge VLESS Reality: 支持官方 [Proxy] 文本格式（Surge iOS 6.0.0+ / Mac 6.12.0+）。
 #
 # ┌──────────────────────────── 架构总览 ────────────────────────────┐
@@ -728,7 +728,10 @@
 #   - 默认管理界面仅监听本机；安装路径独立于工具箱完全卸载清理目录。
 #   - 尚未通过 VPS 真实 DNS 记录更新验收；正式稳定版本维持 v1.9.1。
 # [01] 常量与路径
-SCRIPT_VERSION="v1.9.2-dev1"
+# v1.9.2-dev2:
+#   - Reality 回落滥用防护候选：原生双向限速，可选启用/关闭，不改变节点身份或分流。
+#   - TLS 候选补充共享 CDN / ASN 风险说明；尚待真实 Xray 与 VPS 验收。
+SCRIPT_VERSION="v1.9.2-dev2"
 # ----------------------------- 脚本自更新 --------------------------------------
 SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/ss2022.sh"
 SCRIPT_INSTALL_PATH="/usr/local/bin/ss2022"
@@ -3741,13 +3744,16 @@ select_reality_sni() {
 
     custom=$(($offset+${#choices[@]}+1))
     while true; do
-        echo "请选择 Reality SNI（TLS 1.3 / h2 / X25519 / 证书；ASN 不作为门槛）："
+        echo "请选择 Reality SNI（TLS 1.3 / h2 / X25519 / 证书）："
+        echo "[风险] TLS 通过仅表示握手兼容，不证明目标是非共享 CDN 或同 ASN。"
+        echo "[建议] 经核实优先选择同 ASN、非共享大型 CDN 的目标；不能确认时可选回落防护。"
+        echo "[提示] 工具箱不向第三方提交本机 IP，也不将延迟作为安全证明。"
         if (( offset == 1 )); then
             echo "  1. 保持当前 SNI: $current"
         fi
         for ((i=0; i<${#choices[@]}; i++)); do
             if [[ "$status" == "已验证" ]]; then
-                printf '  %d. %s（%s，TLS 基础通过，%s ms）\n' "$((i+offset+1))" "${choices[i]}" "${choices_names[i]}" "${choices_ms[i]}"
+                printf '  %d. %s（%s，TLS 基础通过，%s ms；CDN/ASN 未核实）\n' "$((i+offset+1))" "${choices[i]}" "${choices_names[i]}" "${choices_ms[i]}"
             else
                 printf '  %d. %s（%s，未验证）\n' "$((i+offset+1))" "${choices[i]}" "${choices_names[i]}"
             fi
@@ -3777,6 +3783,112 @@ select_reality_sni() {
         REALITY_SELECTED_SNI="$selected"
         return 0
     done
+}
+
+# Xray v26.3.27 (the pinned toolbox core) was source-verified to implement
+# both native fallback limits. Older/unknown cores are deliberately not assumed to support them.
+reality_fallback_supported() {
+    local v major minor patch
+    v=$(get_xray_version_raw) || return 1
+    [[ "$v" =~ ^([0-9]{1,4})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    patch=$((10#${BASH_REMATCH[3]}))
+    (( major > 26 || (major == 26 && (minor > 3 || (minor == 3 && patch >= 27))) ))
+}
+
+reality_fallback_profile() {
+    # Per-node randomized bounded values; per-connection token bucket, NOT a global quota.
+    # Explicit opt-in only: upstream warns that fallback throttling creates a fingerprint.
+    local up down threshold burst
+    up=$(( (32 + RANDOM % 33) * 1024 ))
+    down=$(( (64 + RANDOM % 65) * 1024 ))
+    threshold=$(( (512 + RANDOM % 513) * 1024 ))
+    burst=$(( (128 + RANDOM % 129) * 1024 ))
+    jq -cn --argjson up "$up" --argjson down "$down" --argjson threshold "$threshold" --argjson burst "$burst" '{
+        limitFallbackUpload: {afterBytes:$threshold,bytesPerSec:$up,burstBytesPerSec:$burst},
+        limitFallbackDownload: {afterBytes:$threshold,bytesPerSec:$down,burstBytesPerSec:$burst}
+    }'
+}
+
+reality_fallback_read() {
+    [[ -f "$XRAY_CONF" && ! -L "$XRAY_CONF" ]] || return 1
+    jq -ce '
+        [.inbounds[]? | select(.tag=="vless-reality-in")] |
+        if length != 1 or .[0].protocol != "vless" or .[0].streamSettings.security != "reality"
+            or (.[0].streamSettings.realitySettings | type) != "object"
+        then error("not a unique managed Reality inbound")
+        else .[0].streamSettings.realitySettings | with_entries(select(.key == "limitFallbackUpload" or .key == "limitFallbackDownload")) end
+    ' "$XRAY_CONF" 2>/dev/null
+}
+
+reality_fallback_status() {
+    local current
+    current=$(reality_fallback_read) || { echo "UNKNOWN"; return 1; }
+    reality_fallback_status_json "$current"
+}
+
+reality_fallback_status_json() {
+    jq -r '
+        def rate: if type=="object" then .bytesPerSec // 0 else 0 end;
+        ((.limitFallbackUpload | rate)) as $up | ((.limitFallbackDownload | rate)) as $down |
+        if ($up|type)!="number" or ($down|type)!="number" then "UNKNOWN"
+        elif $up>0 and $down>0 then "ON (upload="+($up|tostring)+" B/s, download="+($down|tostring)+" B/s)"
+        elif $up==0 and $down==0 then "OFF"
+        else "PARTIAL" end
+    ' <<<"$1"
+}
+
+reality_fallback_explain() {
+    echo "[说明] Xray 原生限速仅针对未通过 Reality 验证的回落连接，不是总流量上限。"
+    echo "[注意] 回落限速可能产生协议特征；上游优先建议同 ASN 的非共享 CDN 目标。"
+    echo "[注意] 多连接仍可能累计大量流量；不保证阻止 DDoS 或已认证节点滥用。"
+}
+
+reality_fallback_apply() {
+    local action="$1" current profile candidate expected
+    [[ "$action" == on || "$action" == off ]] || return 1
+    [[ -f "$XRAY_CONF" && ! -L "$XRAY_CONF" ]] || { echo "BLOCKED: 未找到本工具箱常规配置文件。"; return 1; }
+    expected=$(sha256sum "$XRAY_CONF") || return 1
+    expected="${expected%% *}"
+    current=$(reality_fallback_read) || { echo "BLOCKED: 未找到唯一的本工具箱 Reality 入口。"; return 1; }
+    [[ -x "$XRAY_BIN" ]] && service_exists "$XRAY_SERVICE_NAME" && service_is_active "$XRAY_SERVICE_NAME" || {
+        echo "BLOCKED: 本工具箱 Xray 未运行，不自动注册或启动其他服务。"; return 1;
+    }
+    if [[ "$action" == on ]]; then
+        reality_fallback_supported || { echo "BLOCKED: 未确认该核心支持原生回落限速，请先检查组件版本。"; return 1; }
+        if [[ "$(reality_fallback_status_json "$current")" == ON* ]]; then echo "PASS: 回落防护已开启，保留原随机参数。"; return 0; fi
+        profile=$(reality_fallback_profile) || return 1
+    else
+        [[ "$current" != "{}" ]] || { echo "PASS: 回落防护已关闭。"; return 0; }
+        profile='{}'
+    fi
+    candidate=$(mktemp "$(dirname "$XRAY_CONF")/.config.fallback.XXXXXX") || return 1
+    if ! jq --argjson profile "$profile" '
+        .inbounds |= map(if .tag=="vless-reality-in" then
+          .streamSettings.realitySettings |= (del(.limitFallbackUpload,.limitFallbackDownload) + $profile)
+        else . end)
+    ' "$XRAY_CONF" > "$candidate" 2>/dev/null; then
+        rm -f "$candidate"; echo "BLOCKED: 无法生成候选配置。"; return 1
+    fi
+    # Existing transaction helper tests and restarts only the managed Xray service.
+    xray_commit_config_candidate "$candidate" "$expected" || return 1
+    echo "PASS: 回落防护配置已切换；节点身份、其他协议与分流字段保持不变。"
+    reality_fallback_status
+}
+
+reality_fallback_menu() {
+    local choice confirm
+    reality_fallback_explain
+    printf '当前回落防护: '; reality_fallback_status || return 1
+    echo "  1. 开启回落防护（随机化限速参数）"
+    echo "  2. 关闭回落防护"
+    echo "  0. 返回"
+    read -rp "请选择 [0-2]: " choice || return 1
+    case "$choice" in 1|2) ;; *) return 0 ;; esac
+    read -rp "操作将短暂重启本工具箱 Xray，确认继续？[y/N]: " confirm || return 1
+    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+    if [[ "$choice" == 1 ]]; then reality_fallback_apply on; else reality_fallback_apply off; fi
 }
 
 update_vless_reality() {
@@ -3822,8 +3934,9 @@ update_vless_reality() {
         echo "  4. 修改服务器地址/域名"
         echo "  5. 重新生成 UUID / Reality Key / Short ID"
         echo "  6. 查看当前节点配置"
+        echo "  7. Reality 回落流量防护"
         echo "  0. 返回"
-        read -rp "请选择 [0-6]: " choice
+        read -rp "请选择 [0-7]: " choice
         new_port="$current_port"; new_uuid="$uuid"; new_sni="$current_sni"; new_private="$private"; new_short_id="$short_id"; new_listen="$current_listen"; new_network="$current_network"; new_public="$public"
         case "$choice" in
             1) select_network_mode_for_update "$current_network" || continue; new_listen="$LISTEN_ADDR"; new_network="$NETWORK_MODE" ;;
@@ -3841,6 +3954,7 @@ update_vless_reality() {
                 new_private="$REALITY_PRIVATE_KEY"; new_public="$REALITY_PUBLIC_KEY"; new_uuid=$("$XRAY_BIN" uuid 2>/dev/null | head -n1); new_short_id=$(openssl rand -hex 8) || continue
                 ;;
             6) view_vless_config; pause; continue ;;
+            7) reality_fallback_menu; pause; continue ;;
             0) return ;;
             *) continue ;;
         esac
@@ -4265,7 +4379,7 @@ deploy_shadowtls() {
 }
 
 deploy_vless_reality() {
-    local vless_port uuid sni short_id reality_sni_choice
+    local vless_port uuid sni short_id reality_sni_choice fallback_profile='{}' fallback_confirm=""
     local REALITY_PRIVATE_KEY="" REALITY_PUBLIC_KEY=""
     if xray_vless_exists; then
         echo -e "${YELLOW}VLESS Reality (Xray) 已存在。请返回并选择“更新”或“删除”。${PLAIN}"; pause; return
@@ -4293,9 +4407,15 @@ deploy_vless_reality() {
     short_id=$(openssl rand -hex 8) || { echo -e "${RED}[错误] Short ID 生成失败。${PLAIN}"; pause; return; }
     select_reality_sni "" || { echo "已取消 Reality SNI 选择。"; return; }
     sni="$REALITY_SELECTED_SNI"
+    reality_fallback_explain
+    read -rp "是否为新节点开启回落防护？[y/N]: " fallback_confirm || return
+    if [[ "$fallback_confirm" =~ ^[Yy]$ ]]; then
+        reality_fallback_supported || { echo "BLOCKED: 核心版本未确认支持回落限速。"; return 1; }
+        fallback_profile=$(reality_fallback_profile) || return 1
+    fi
     ask_server_host
     ask_node_name "vless" || return
-    if write_xray_vless_config "$LISTEN_ADDR" "$vless_port" "$uuid" "$sni" "$REALITY_PRIVATE_KEY" "$short_id"; then
+    if write_xray_vless_config "$LISTEN_ADDR" "$vless_port" "$uuid" "$sni" "$REALITY_PRIVATE_KEY" "$short_id" "$fallback_profile"; then
         save_mode_state "vless" "$(jq -n --arg host "$SERVER_HOST" --arg network "$NETWORK_MODE" --arg public_key "$REALITY_PUBLIC_KEY" --arg name "$NODE_NAME" '{host:$host,network:$network,public_key:$public_key,core:"xray",name:$name}')" || true
         apply_routing_config >/dev/null 2>&1 || echo -e "${YELLOW}[提示] VLESS 已部署，但现有分流配置未能自动应用。${PLAIN}"
         echo -e "${GREEN}✔ VLESS Reality (Xray) 部署成功。${PLAIN}"
@@ -4459,42 +4579,79 @@ ask_xray_port() {
     done
 }
 
+# Commit a candidate for this dedicated Xray service. The candidate must be in
+# the same directory for atomic replacement. Existing config is preserved on failure.
+xray_commit_config_candidate() {
+    local candidate="$1" expected="${2:-}" backup="" actual="" had_old=0
+    if [[ ! -f "$candidate" || -L "$candidate" || -L "$XRAY_CONF" ]]; then
+        rm -f "$candidate"; echo "BLOCKED: 非常规配置文件。"; return 1
+    fi
+    if ! chown root:"$XRAY_GROUP" "$candidate" || ! chmod 640 "$candidate" ||
+       ! "$XRAY_BIN" run -test -format json -config "$candidate" >/dev/null 2>&1; then
+        rm -f "$candidate"; echo "BLOCKED: Xray 候选配置校验失败，原配置未变。"; return 1
+    fi
+    if [[ -n "$expected" ]]; then
+        actual=$(sha256sum "$XRAY_CONF") || actual=""
+        if [[ "${actual%% *}" != "$expected" ]]; then
+            rm -f "$candidate"; echo "BLOCKED: 配置已变化，请重新打开菜单。"; return 1
+        fi
+    fi
+    if [[ -f "$XRAY_CONF" ]]; then
+        had_old=1
+        backup=$(mktemp "$(dirname "$XRAY_CONF")/.config.rollback.XXXXXX") || { rm -f "$candidate"; return 1; }
+        if ! cp -p "$XRAY_CONF" "$backup"; then rm -f "$candidate" "$backup"; return 1; fi
+    fi
+    if ! mv -f "$candidate" "$XRAY_CONF"; then rm -f "$candidate" "$backup"; return 1; fi
+    if service_restart "$XRAY_SERVICE_NAME" >/dev/null 2>&1; then
+        sleep 2
+        if service_is_active "$XRAY_SERVICE_NAME"; then
+            rm -f "$backup"
+            echo "PASS: Xray 配置已校验，专用服务处于运行状态。"
+            return 0
+        fi
+    fi
+    echo "FAIL: Xray 未保持运行，正在恢复原配置。"
+    if (( had_old )); then
+        if mv -f "$backup" "$XRAY_CONF" && service_restart "$XRAY_SERVICE_NAME" >/dev/null 2>&1; then
+            sleep 2
+            if service_is_active "$XRAY_SERVICE_NAME"; then echo "ROLLBACK_PASS"; return 1; fi
+        fi
+        echo "ROLLBACK_FAILED: 请通过控制台检查专用 Xray 服务。"; return 1
+    fi
+    service_stop "$XRAY_SERVICE_NAME" >/dev/null 2>&1 || true
+    rm -f "$XRAY_CONF"
+    echo "ROLLBACK_NEW_CONFIG_REMOVED"
+    return 1
+}
+
 write_xray_vless_config() {
-    local listen="$1" port="$2" uuid="$3" sni="$4" private="$5" short_id="$6" candidate backup="" had_old=0
-    local conf_dir
+    local listen="$1" port="$2" uuid="$3" sni="$4" private="$5" short_id="$6" candidate
+    local conf_dir profile="${7:-}" expected=""
+    if [[ -f "$XRAY_CONF" ]]; then
+        expected=$(sha256sum "$XRAY_CONF") || return 1
+        expected="${expected%% *}"
+        # Preserve current protection during any unrelated node update.
+        [[ -n "$profile" ]] || profile=$(reality_fallback_read) || return 1
+    fi
+    [[ -n "$profile" ]] || profile='{}'
+    if [[ "$profile" != '{}' ]] && ! reality_fallback_supported; then
+        echo "BLOCKED: 未确认当前 Xray 支持已有回落防护配置。"; return 1
+    fi
     conf_dir=$(dirname "$XRAY_CONF")
     mkdir -p "$conf_dir" || return 1
     chown root:"$XRAY_GROUP" "$conf_dir" 2>/dev/null || true
     chmod 750 "$conf_dir"
     candidate=$(mktemp "${conf_dir}/config.tmp.json.XXXXXX") || return 1
-    jq -n --arg listen "$listen" --argjson port "$port" --arg uuid "$uuid" --arg sni "$sni" --arg private "$private" --arg sid "$short_id" '{
+    jq -n --arg listen "$listen" --argjson port "$port" --arg uuid "$uuid" --arg sni "$sni" --arg private "$private" --arg sid "$short_id" --argjson fallback "$profile" '{
       log:{loglevel:"warning"},
       inbounds:[{
         listen:$listen, port:$port, protocol:"vless", tag:"vless-reality-in",
         settings:{clients:[{id:$uuid,flow:"xtls-rprx-vision"}],decryption:"none"},
-        streamSettings:{network:"tcp",security:"reality",realitySettings:{show:false,dest:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}
+        streamSettings:{network:"tcp",security:"reality",realitySettings:({show:false,dest:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$private,shortIds:[$sid]} + $fallback)}
       }],
       outbounds:[{protocol:"freedom",tag:"direct"}]
     }' > "$candidate" || { rm -f "$candidate"; return 1; }
-    chown root:"$XRAY_GROUP" "$candidate" 2>/dev/null || true
-    chmod 640 "$candidate"
-    echo -e "${YELLOW}>> 校验新 Xray 配置...${PLAIN}"
-    if ! "$XRAY_BIN" run -test -format json -config "$candidate"; then
-        echo -e "${RED}[错误] 新 Xray 配置未通过测试，原配置保持不变。${PLAIN}"; rm -f "$candidate"; return 1
-    fi
-    if [[ -f "$XRAY_CONF" ]]; then
-        had_old=1; backup=$(mktemp "$(dirname "$XRAY_CONF")/config.rollback.json.XXXXXX") || { rm -f "$candidate"; return 1; }; cp -a "$XRAY_CONF" "$backup"
-    fi
-    mv -f "$candidate" "$XRAY_CONF" || { rm -f "$candidate" "$backup"; return 1; }
-    chown root:"$XRAY_GROUP" "$XRAY_CONF"; chmod 640 "$XRAY_CONF"
-    if ! service_restart "$XRAY_SERVICE_NAME"; then
-        echo -e "${RED}[错误] Xray 新配置启动失败，正在回滚...${PLAIN}"
-        if [[ $had_old -eq 1 && -f "$backup" ]]; then mv -f "$backup" "$XRAY_CONF"; chown root:"$XRAY_GROUP" "$XRAY_CONF"; chmod 640 "$XRAY_CONF"; service_restart "$XRAY_SERVICE_NAME" || true; else rm -f "$XRAY_CONF"; fi
-        service_log_tail "$XRAY_SERVICE_NAME" 30 || true
-        return 1
-    fi
-    rm -f "$backup"
-    echo -e "${GREEN}✔ Xray 配置已校验并安全切换。${PLAIN}"
+    xray_commit_config_candidate "$candidate" "$expected"
 }
 
 ensure_snell_user() {

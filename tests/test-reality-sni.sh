@@ -53,3 +53,149 @@ fallback=$(select_reality_sni "" <<<"0" || true)
     echo 'FAIL: no compliant targets not labeled unverified'; exit 1
 }
 echo 'PASS: Reality SNI output parser, bounded ranking, preservation and fallback'
+
+# Native fallback protection: isolated JSON/transaction tests. No real core or service calls.
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+XRAY_BIN="$fixture/xray"
+XRAY_CONF="$fixture/config.json"
+cat > "$XRAY_BIN" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  version) printf 'Xray %s (Xray, Penetrates Everything.)\n' "${FAKE_XRAY_VERSION:-26.3.27}" ;;
+  run) [[ "${2:-}" == -test && "${FAKE_XRAY_TEST:-ok}" == ok ]] ;;
+  *) exit 1 ;;
+esac
+SH
+chmod 700 "$XRAY_BIN"
+# Test fixtures intentionally use invalid placeholders, never actual credentials.
+cat > "$fixture/original" <<'JSON'
+{"log":{"loglevel":"warning"},"inbounds":[{"tag":"vless-reality-in","protocol":"vless","listen":"::","port":443,"settings":{"clients":[{"id":"FIXTURE_UUID"}],"decryption":"none"},"streamSettings":{"security":"reality","realitySettings":{"dest":"example.org:443","serverNames":["example.org"],"privateKey":"FIXTURE_KEY","shortIds":["00"]}}},{"tag":"other","protocol":"socks"}],"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"route-custom","protocol":"blackhole"}],"routing":{"rules":[{"outboundTag":"route-custom","domain":["example.org"]}]}}
+JSON
+cp -p "$fixture/original" "$XRAY_CONF"
+RESTART_COUNT=0
+FAIL_RESTARTS=0
+FAIL_ACTIVE_ON_RESTART=0
+UNIT=yes
+ACTIVE=yes
+service_exists() { [[ "$1" == "$XRAY_SERVICE_NAME" && "$UNIT" == yes ]]; }
+service_is_active() {
+    [[ "$1" == "$XRAY_SERVICE_NAME" && "$ACTIVE" == yes ]] || return 1
+    if (( FAIL_ACTIVE_ON_RESTART > 0 && RESTART_COUNT == FAIL_ACTIVE_ON_RESTART )); then return 1; fi
+    return 0
+}
+service_restart() {
+    [[ "$1" == "$XRAY_SERVICE_NAME" ]] || return 99
+    RESTART_COUNT=$((RESTART_COUNT+1))
+    if (( FAIL_RESTARTS > 0 )); then FAIL_RESTARTS=$((FAIL_RESTARTS-1)); return 1; fi
+    return 0
+}
+service_stop() { [[ "$1" == "$XRAY_SERVICE_NAME" ]]; }
+chown() { :; } # Tests never need root.
+sleep() { :; }
+expect_fail() {
+    if "$@" >/dev/null 2>&1; then echo "FAIL: unexpectedly accepted operation"; exit 1; fi
+}
+strip_limits() {
+    jq -S '.inbounds |= map(if .tag=="vless-reality-in" then .streamSettings.realitySettings |= del(.limitFallbackUpload,.limitFallbackDownload) else . end)' "$1"
+}
+assert_unchanged() { cmp -s "$XRAY_CONF" "$fixture/original"; }
+
+reality_fallback_supported
+export FAKE_XRAY_VERSION=26.3.26
+expect_fail reality_fallback_supported
+expect_fail reality_fallback_apply on
+assert_unchanged
+[[ "$RESTART_COUNT" == 0 ]]
+export FAKE_XRAY_VERSION=unknown
+expect_fail reality_fallback_supported
+export FAKE_XRAY_VERSION=26.3.27
+[[ "$(reality_fallback_status)" == OFF ]]
+for _ in {1..10}; do
+    profile=$(reality_fallback_profile)
+    jq -e '
+      .limitFallbackUpload.bytesPerSec >= 32768 and .limitFallbackUpload.bytesPerSec <= 65536
+      and .limitFallbackDownload.bytesPerSec >= 65536 and .limitFallbackDownload.bytesPerSec <= 131072
+      and .limitFallbackUpload.afterBytes >= 524288 and .limitFallbackUpload.afterBytes <= 1048576
+      and .limitFallbackUpload.burstBytesPerSec >= 131072 and .limitFallbackUpload.burstBytesPerSec <= 262144
+    ' <<< "$profile" >/dev/null
+done
+# Reject unavailable services and user cancellation before any write.
+UNIT=no
+expect_fail reality_fallback_apply on
+UNIT=yes; ACTIVE=no
+expect_fail reality_fallback_apply on
+ACTIVE=yes
+reality_fallback_menu <<< $'1\nn' >/dev/null
+assert_unchanged
+[[ "$RESTART_COUNT" == 0 ]]
+
+# Invalid config, duplicate inbound, symlink, and failed Xray precheck never restart or alter source.
+jq '.inbounds += [.inbounds[0]]' "$fixture/original" > "$XRAY_CONF"
+cp "$XRAY_CONF" "$fixture/duplicate"
+expect_fail reality_fallback_apply on
+cmp -s "$XRAY_CONF" "$fixture/duplicate"
+rm -f "$XRAY_CONF"; ln -s "$fixture/original" "$XRAY_CONF"
+expect_fail reality_fallback_apply on
+[[ -L "$XRAY_CONF" ]]
+rm -f "$XRAY_CONF"; cp -p "$fixture/original" "$XRAY_CONF"
+export FAKE_XRAY_TEST=bad
+expect_fail reality_fallback_apply on
+assert_unchanged
+[[ "$RESTART_COUNT" == 0 ]]
+export FAKE_XRAY_TEST=ok
+
+# Failed restart restores the original byte-for-byte.
+FAIL_RESTARTS=1
+expect_fail reality_fallback_apply on
+assert_unchanged
+[[ "$RESTART_COUNT" == 2 ]]
+# Valid profile only modifies the two official settings.
+reality_fallback_apply on >/dev/null
+[[ "$(reality_fallback_status)" == ON* ]]
+cmp <(strip_limits "$XRAY_CONF") <(jq -S . "$fixture/original")
+profile=$(reality_fallback_read)
+cp "$XRAY_CONF" "$fixture/enabled"
+[[ "$RESTART_COUNT" == 3 ]]
+reality_fallback_apply on >/dev/null
+cmp -s "$XRAY_CONF" "$fixture/enabled"
+[[ "$RESTART_COUNT" == 3 ]]
+# Ordinary full node update retains the actual limits instead of generating new values.
+write_xray_vless_config '::' 8443 FIXTURE_UUID example.org FIXTURE_KEY 00 >/dev/null
+[[ "$(reality_fallback_read)" == "$profile" ]]
+[[ "$RESTART_COUNT" == 4 ]]
+# A failed disable preserves both limits; successful disable removes only those fields.
+cp "$XRAY_CONF" "$fixture/updated"
+FAIL_RESTARTS=1
+expect_fail reality_fallback_apply off
+cmp -s "$XRAY_CONF" "$fixture/updated"
+reality_fallback_apply off >/dev/null
+[[ "$(reality_fallback_status)" == OFF ]]
+cmp <(jq -S . "$XRAY_CONF") <(strip_limits "$fixture/updated")
+[[ "$RESTART_COUNT" == 7 ]]
+reality_fallback_apply off >/dev/null
+[[ "$RESTART_COUNT" == 7 ]]
+# Fresh deploy with no profile creates a valid unprotected configuration.
+rm -f "$XRAY_CONF"
+write_xray_vless_config '::' 443 FIXTURE_UUID example.org FIXTURE_KEY 00 >/dev/null
+[[ "$(reality_fallback_status)" == OFF ]]
+# Fresh explicit opt-in creates both native limits.
+rm -f "$XRAY_CONF"
+write_xray_vless_config '::' 443 FIXTURE_UUID example.org FIXTURE_KEY 00 "$profile" >/dev/null
+[[ "$(reality_fallback_read)" == "$profile" ]]
+# A concurrent file change detected before commit must not replace active configuration.
+expected=$(sha256sum "$XRAY_CONF"); expected="${expected%% *}"
+cp "$XRAY_CONF" "$fixture/stale"
+printf '\n' >> "$XRAY_CONF"
+cp "$XRAY_CONF" "$fixture/concurrent"
+expect_fail xray_commit_config_candidate "$fixture/stale" "$expected"
+cmp -s "$XRAY_CONF" "$fixture/concurrent"
+[[ ! -f "$fixture/stale" ]]
+# Restart may succeed but fail the activity check; the original must still be restored.
+FAIL_ACTIVE_ON_RESTART=$((RESTART_COUNT+1))
+out=$(reality_fallback_apply off 2>&1) && { echo 'FAIL: inactive service accepted'; exit 1; }
+[[ "$out" == *ROLLBACK_PASS* && "$out" != *FIXTURE_KEY* && "$out" != *FIXTURE_UUID* ]]
+cmp -s "$XRAY_CONF" "$fixture/concurrent"
+# No transaction artifacts remain after success or successful rollback.
+[[ -z "$(find "$fixture" -maxdepth 1 -name '.config.*' -print)" ]]
+echo "PASS: native Reality fallback opt-in, identity/routing preservation, core guard, rollback and idempotence"
