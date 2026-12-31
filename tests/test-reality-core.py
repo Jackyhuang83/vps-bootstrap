@@ -18,6 +18,7 @@ import time
 import uuid
 
 SIZE = 8192
+LONG_SIZE = 384 * 1024
 PAYLOAD = b"r" * SIZE
 HOST = "127.0.0.1"
 
@@ -39,11 +40,15 @@ class EchoTLS(socketserver.BaseRequestHandler):
         try:
             with self.server.context.wrap_socket(self.request, server_side=True) as sock:
                 sock.settimeout(35)
-                if recv_exact(sock, SIZE) != PAYLOAD:
+                size = int.from_bytes(recv_exact(sock, 4), "big")
+                if size not in (SIZE, LONG_SIZE):
+                    return
+                payload = b"r" * size
+                if recv_exact(sock, size) != payload:
                     return
                 sock.sendall(b"A")
                 if recv_exact(sock, 1) == b"G":
-                    sock.sendall(PAYLOAD)
+                    sock.sendall(payload)
         except (OSError, RuntimeError):
             pass
 
@@ -103,7 +108,7 @@ def core(binary, path, config, port):
                 child.kill()
                 child.wait()
 
-def fallback(port):
+def fallback(port, size=SIZE):
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     c.check_hostname = False
     c.verify_mode = ssl.CERT_NONE  # Deliberate, ephemeral loopback fixture certificate only.
@@ -112,12 +117,12 @@ def fallback(port):
     with socket.create_connection((HOST, port), timeout=35) as raw:
         with c.wrap_socket(raw, server_hostname="fixture.example") as sock:
             start = time.monotonic()
-            sock.sendall(PAYLOAD)
+            sock.sendall(size.to_bytes(4, "big") + b"r" * size)
             assert recv_exact(sock, 1) == b"A"
             up = time.monotonic() - start
             start = time.monotonic()
             sock.sendall(b"G")
-            assert recv_exact(sock, SIZE) == PAYLOAD
+            assert recv_exact(sock, size) == b"r" * size
             return up, time.monotonic() - start
 
 def auth(socks_port, http_port):
@@ -142,12 +147,18 @@ def main():
             if len(sys.argv) == 1:
                 up, down = fallback(target_port)
                 assert max(up, down) < 3
-                print("PASS: loopback TLS test fixture")
+                assert max(fallback(target_port, LONG_SIZE)) < 3
+                print("PASS: loopback TLS test fixture (8 and 384 KiB)")
                 return
             binary = sys.argv[1]
-            profile = json.loads(os.environ["REALITY_TEST_PROFILE"])
+            profile = json.loads(os.environ["REALITY_TEST_STRICT"])
+            balanced = json.loads(os.environ["REALITY_TEST_BALANCED"])
             assert all(profile[k] == {"afterBytes": 0, "bytesPerSec": 1024, "burstBytesPerSec": 1024}
                        for k in ("limitFallbackUpload", "limitFallbackDownload"))
+            for name, lo, hi in (("limitFallbackUpload", 16, 32), ("limitFallbackDownload", 32, 64)):
+                params = balanced[name]
+                assert lo * 1024 <= params["bytesPerSec"] <= hi * 1024
+                assert all(64 * 1024 <= params[k] <= 128 * 1024 for k in ("afterBytes", "burstBytesPerSec"))
             output = run([binary, "x25519"]).decode()
             private = re.search(r"^Private(?:Key| key):\s*(\S+)", output, re.M)
             public = re.search(r"^(?:Password(?: \(PublicKey\))?|Public key):\s*(\S+)", output, re.M)
@@ -174,16 +185,25 @@ def main():
                             "publicKey":public.group(1),"shortId":sid,"spiderX":"/"}}}]}
             with core(binary, path / "server.json", config({}), port), core(binary, path / "client.json", client, socks):
                 baseline = fallback(port)
+                baseline_long = fallback(port, LONG_SIZE)
                 baseline_auth = auth(socks, http_port)
             with core(binary, path / "server.json", config(profile), port), core(binary, path / "client.json", client, socks):
                 strict = fallback(port)
                 strict_auth = auth(socks, http_port)
-            print(f"fallback baseline up/down={baseline[0]:.2f}/{baseline[1]:.2f}s; strict={strict[0]:.2f}/{strict[1]:.2f}s")
-            print(f"authenticated baseline/strict={baseline_auth:.2f}/{strict_auth:.2f}s")
-            assert max(baseline) < 3, "unexpectedly slow unthrottled control"
-            assert min(strict) >= 5, "fallback direction not throttled"
-            assert strict_auth < max(4, baseline_auth + 3), "authenticated flow slowed"
-            print("PASS: real Xray fallback upload/download and authenticated proxy A/B")
+            with core(binary, path / "server.json", config(balanced), port), core(binary, path / "client.json", client, socks):
+                balanced_small = fallback(port)
+                balanced_long = fallback(port, LONG_SIZE)
+                balanced_auth = auth(socks, http_port)
+            print(f"8 KiB fallback baseline up/down={baseline[0]:.2f}/{baseline[1]:.2f}s; strict={strict[0]:.2f}/{strict[1]:.2f}s; balanced={balanced_small[0]:.2f}/{balanced_small[1]:.2f}s")
+            print(f"384 KiB fallback baseline up/down={baseline_long[0]:.2f}/{baseline_long[1]:.2f}s; balanced={balanced_long[0]:.2f}/{balanced_long[1]:.2f}s")
+            print(f"balanced configured upload/download={balanced['limitFallbackUpload']['bytesPerSec']//1024}/{balanced['limitFallbackDownload']['bytesPerSec']//1024} KiB/s")
+            print(f"authenticated baseline/strict/balanced={baseline_auth:.2f}/{strict_auth:.2f}/{balanced_auth:.2f}s")
+            assert max(baseline + baseline_long) < 3, "unexpectedly slow unthrottled control"
+            assert min(strict) >= 5, "strict fallback direction not throttled"
+            assert max(balanced_small) < 3, "balanced initial small flow unexpectedly slow"
+            assert min(balanced_long) >= 1.0, "balanced sustained fallback direction not throttled"
+            assert max(strict_auth, balanced_auth) < max(4, baseline_auth + 3), "authenticated flow slowed"
+            print("PASS: real Xray strict and balanced fallback plus authenticated proxy A/B")
 
 if __name__ == "__main__":
     try:

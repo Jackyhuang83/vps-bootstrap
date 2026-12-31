@@ -171,7 +171,7 @@ export FAKE_XRAY_VERSION=unknown
 expect_fail reality_fallback_supported
 export FAKE_XRAY_VERSION=26.3.27
 [[ "$(reality_fallback_status)" == OFF ]]
-profile=$(reality_fallback_profile)
+profile=$(reality_fallback_profile strict)
 jq -e '
   .limitFallbackUpload == {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}
   and .limitFallbackDownload == {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}
@@ -264,6 +264,78 @@ cmp <(strip_limits "$XRAY_CONF") <(strip_limits "$fixture/legacy-profile")
 [[ "$RESTART_COUNT" == "$((before+1))" ]]
 reality_fallback_apply on >/dev/null
 [[ "$RESTART_COUNT" == "$((before+1))" ]]
+# Balanced profile bounds, recognition and per-node randomness, without a production dependency.
+balanced=$(reality_fallback_profile)
+[[ "$(reality_fallback_mode_json "$balanced")" == balanced ]]
+[[ "$(reality_fallback_mode_json "$profile")" == strict ]]
+[[ "$(reality_fallback_mode_json '{}')" == off ]]
+[[ "$(reality_fallback_mode_json '{"limitFallbackUpload":{"bytesPerSec":123}}')" == custom ]]
+different=0
+for _ in {1..12}; do
+    draw=$(reality_fallback_profile balanced)
+    [[ "$(reality_fallback_mode_json "$draw")" == balanced ]]
+    jq -e '
+      .limitFallbackUpload.bytesPerSec >= 16384 and .limitFallbackUpload.bytesPerSec <= 32768 and
+      .limitFallbackDownload.bytesPerSec >= 32768 and .limitFallbackDownload.bytesPerSec <= 65536 and
+      ([.limitFallbackUpload,.limitFallbackDownload] | all(.afterBytes>=65536 and .afterBytes<=131072 and
+       .burstBytesPerSec>=65536 and .burstBytesPerSec<=131072))' <<<"$draw" >/dev/null
+    [[ "$draw" != "$balanced" ]] && different=1
+done
+[[ "$different" == 1 ]]
+before=$RESTART_COUNT
+reality_fallback_menu <<< $'1\ny' >/dev/null
+persisted=$(reality_fallback_read)
+[[ "$(reality_fallback_mode_json "$persisted")" == balanced ]]
+[[ "$(reality_fallback_status)" == "ON (balanced,"* ]]
+[[ "$RESTART_COUNT" == "$((before+1))" ]]
+cp "$XRAY_CONF" "$fixture/balanced"
+reality_fallback_apply balanced >/dev/null
+cmp -s "$XRAY_CONF" "$fixture/balanced"
+[[ "$RESTART_COUNT" == "$((before+1))" ]]
+# Unrelated port or SNI updates must retain all six randomized values.
+write_xray_vless_config '::' 22224 FIXTURE_UUID example.org FIXTURE_KEY 00 >/dev/null
+[[ "$(reality_fallback_read)" == "$persisted" ]]
+jq -e '.inbounds[0].port==22224 and .inbounds[0].streamSettings.realitySettings.dest=="example.org:443"' "$XRAY_CONF" >/dev/null
+cp "$XRAY_CONF" "$fixture/balanced-updated"
+FAIL_RESTARTS=1
+expect_fail reality_fallback_apply strict
+cmp -s "$XRAY_CONF" "$fixture/balanced-updated"
+reality_fallback_menu <<< $'2\ny' >/dev/null
+[[ "$(reality_fallback_read)" == "$profile" ]]
+reality_fallback_menu <<< $'3\ny' >/dev/null
+[[ "$(reality_fallback_read)" == '{}' ]]
+# New node balanced config and strict mode remain distinct; no silent migration.
+rm -f "$XRAY_CONF"
+write_xray_vless_config '::' 22224 FIXTURE_UUID example.org FIXTURE_KEY 00 "$balanced" >/dev/null
+[[ "$(reality_fallback_read)" == "$balanced" ]]
+# Random local port picker skips current, configured and active ports; never falls back silently.
+shuf() { printf '%s\n' 22221 22222 22223 22224; }
+ss() { return 0; }
+xray_port_conflict_configured() { [[ "$1" == 22222 ]]; }
+port_in_use_by_other_process() { [[ "$1" == 22223 ]]; }
+service_main_pid() { printf '98765\n'; }
+# Most CI/sandbox kernels use the default ephemeral range outside the chosen test range.
+if read -r ephemeral_low ephemeral_high </proc/sys/net/ipv4/ip_local_port_range &&
+    (( ephemeral_low <= 22224 && ephemeral_high >= 22221 )); then
+    expect_fail reality_random_high_port 22221
+else
+    [[ "$(reality_random_high_port 22221)" == 22224 ]]
+    ask_xray_port "fixture" 443 <<<"r" >/dev/null
+    [[ "$PORT" == 22221 ]]
+    ask_xray_port "fixture" 22221 22221 <<<"r" >/dev/null
+    [[ "$PORT" == 22224 ]]
+fi
+ask_xray_port "fixture" 443 <<<"" >/dev/null
+[[ "$PORT" == 443 ]]
+ask_xray_port "fixture" 22221 22221 <<<"" >/dev/null
+[[ "$PORT" == 22221 ]]
+shuf() { printf '%s\n' 22222 22223; }
+expect_fail reality_random_high_port
+ask_xray_port "fixture" 443 <<< $'r\n23456' >/dev/null
+[[ "$PORT" == 23456 ]]
+ss() { return 1; }
+expect_fail reality_random_high_port
+echo 'PASS: balanced bounds, stable saved parameters, explicit mode transitions, rollback, local random port conflict/cancel checks'
 # No transaction artifacts remain after success or successful rollback.
 [[ -z "$(find "$fixture" -maxdepth 1 -name '.config.*' -print)" ]]
-echo "PASS: native Reality 1 KiB/s strict fallback opt-in, identity/routing preservation, core guard, rollback and idempotence"
+echo "PASS: native Reality balanced / strict / off, identity/routing preservation, core guard, rollback and idempotence"

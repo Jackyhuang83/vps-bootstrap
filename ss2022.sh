@@ -729,7 +729,7 @@
 #   - 尚未通过 VPS 真实 DNS 记录更新验收；正式稳定版本维持 v1.9.1。
 # [01] 常量与路径
 # v1.9.2-dev2:
-#   - Reality 回落滥用防护候选：原生双向各 1 KiB/s，可选启用/关闭，不改变节点身份或分流。
+#   - Reality 回落滥用防护候选：原生均衡/严格/关闭三档，均衡随机参数及可选随机高位端口，不改变既有节点身份或分流。
 #   - SNI 候选复用社区名单、官方 CDN 网段识别与同 ASN 优先；尚待真实 Xray 与 VPS 验收。
 SCRIPT_VERSION="v1.9.2-dev2"
 # ----------------------------- 脚本自更新 --------------------------------------
@@ -3959,13 +3959,43 @@ reality_fallback_supported() {
 }
 
 reality_fallback_profile() {
-    # User-selected strict mode: exact 1 KiB/s per direction per fallback connection.
-    # No initial unmetered payload allowance; upstream still handles the TLS handshake.
-    # Explicit opt-in only: this low fixed rate creates a detectable protocol feature.
-    jq -cn '{
-        limitFallbackUpload: {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024},
-        limitFallbackDownload: {afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}
-    }'
+    local mode="${1:-balanced}" up down ua da ub db
+    case "$mode" in
+        off) printf '{}\n'; return 0 ;;
+        strict)
+            # Explicit opt-in: a uniform 1 KiB/s rate creates an identifiable feature.
+            jq -cn '{limitFallbackUpload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024},
+                limitFallbackDownload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}}'
+            ;;
+        balanced)
+            # Not secret/random key generation: bounded per-node parameters saved once in the native config.
+            # The two directions each receive independent threshold and burst draws, in whole KiB.
+            up=$(( (16 + RANDOM % 17) * 1024 ))
+            down=$(( (32 + RANDOM % 33) * 1024 ))
+            ua=$(( (64 + RANDOM % 65) * 1024 ))
+            da=$(( (64 + RANDOM % 65) * 1024 ))
+            ub=$(( (64 + RANDOM % 65) * 1024 ))
+            db=$(( (64 + RANDOM % 65) * 1024 ))
+            jq -cn --argjson up "$up" --argjson down "$down" --argjson ua "$ua" --argjson da "$da" --argjson ub "$ub" --argjson db "$db" '{
+              limitFallbackUpload:{afterBytes:$ua,bytesPerSec:$up,burstBytesPerSec:$ub},
+              limitFallbackDownload:{afterBytes:$da,bytesPerSec:$down,burstBytesPerSec:$db}}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Classify from the native settings, without adding private metadata or re-randomizing on every update.
+reality_fallback_mode_json() {
+    jq -r '
+      def kib_between($lo;$hi): type=="number" and .>=($lo*1024) and .<=($hi*1024) and (. % 1024 == 0);
+      def balanced($lo;$hi): type=="object" and keys==["afterBytes","burstBytesPerSec","bytesPerSec"] and
+        (.bytesPerSec|kib_between($lo;$hi)) and (.afterBytes|kib_between(64;128)) and (.burstBytesPerSec|kib_between(64;128));
+      if .=={} then "off"
+      elif .=={limitFallbackUpload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024},
+        limitFallbackDownload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}} then "strict"
+      elif type=="object" and keys==["limitFallbackDownload","limitFallbackUpload"] and
+        (.limitFallbackUpload|balanced(16;32)) and (.limitFallbackDownload|balanced(32;64)) then "balanced"
+      else "custom" end' <<<"$1"
 }
 
 reality_fallback_read() {
@@ -3986,11 +4016,13 @@ reality_fallback_status() {
 }
 
 reality_fallback_status_json() {
-    jq -r '
+    local mode
+    mode=$(reality_fallback_mode_json "$1") || return 1
+    jq -r --arg mode "$mode" '
         def rate: if type=="object" then .bytesPerSec // 0 else 0 end;
         ((.limitFallbackUpload | rate)) as $up | ((.limitFallbackDownload | rate)) as $down |
         if ($up|type)!="number" or ($down|type)!="number" then "UNKNOWN"
-        elif $up>0 and $down>0 then "ON (upload="+($up|tostring)+" B/s, download="+($down|tostring)+" B/s)"
+        elif $up>0 and $down>0 then "ON ("+$mode+", upload="+($up|tostring)+" B/s, download="+($down|tostring)+" B/s)"
         elif $up==0 and $down==0 then "OFF"
         else "PARTIAL" end
     ' <<<"$1"
@@ -3998,13 +4030,22 @@ reality_fallback_status_json() {
 
 reality_fallback_explain() {
     echo "[说明] Xray 原生限速仅针对未通过 Reality 验证的回落连接，不是总流量上限。"
-    echo "[注意] 1 KiB/s 固定低速可能产生明显的协议特征；上游优先建议同 ASN 的非共享 CDN 目标。"
-    echo "[注意] 多连接仍可能累计大量流量；不保证阻止 DDoS 或已认证节点滥用。"
+    echo "[注意] 均衡参数随机化降低统一固定参数风险，但任何回落限速都可能产生协议特征。"
+    echo "[注意] 上游优先建议同 ASN 的非共享 CDN 目标；多连接仍可累积，不保证阻止 DDoS。"
+}
+
+reality_fallback_options() {
+    echo "  1. 均衡防护（推荐，上传 16–32 / 下载 32–64 KiB/s；随机参数）"
+    echo "  2. 严格防护（上传、下载各 1 KiB/s；特征明显）"
+    echo "  3. 关闭回落防护"
+    echo "  0. 返回"
 }
 
 reality_fallback_apply() {
-    local action="$1" current profile candidate expected
-    [[ "$action" == on || "$action" == off ]] || return 1
+    local action="$1" current profile candidate expected current_mode
+    # Preserve the earlier candidate's internal on=严格 alias.
+    [[ "$action" == on ]] && action=strict
+    case "$action" in balanced|strict|off) ;; *) return 1 ;; esac
     [[ -f "$XRAY_CONF" && ! -L "$XRAY_CONF" ]] || { echo "BLOCKED: 未找到本工具箱常规配置文件。"; return 1; }
     expected=$(sha256sum "$XRAY_CONF") || return 1
     expected="${expected%% *}"
@@ -4012,16 +4053,16 @@ reality_fallback_apply() {
     [[ -x "$XRAY_BIN" ]] && service_exists "$XRAY_SERVICE_NAME" && service_is_active "$XRAY_SERVICE_NAME" || {
         echo "BLOCKED: 本工具箱 Xray 未运行，不自动注册或启动其他服务。"; return 1;
     }
-    if [[ "$action" == on ]]; then
+    if [[ "$action" != off ]]; then
         reality_fallback_supported || { echo "BLOCKED: 未确认该核心支持原生回落限速，请先检查组件版本。"; return 1; }
-        profile=$(reality_fallback_profile) || return 1
-        if jq -e --argjson profile "$profile" '. == $profile' <<<"$current" >/dev/null 2>&1; then
-            echo "PASS: 已启用双向 1 KiB/s 严格回落防护。"; return 0
+        current_mode=$(reality_fallback_mode_json "$current") || return 1
+        if [[ "$current_mode" == "$action" ]]; then
+            echo "PASS: 已启用该防护模式，保留原参数，不重启。"; return 0
         fi
     else
         [[ "$current" != "{}" ]] || { echo "PASS: 回落防护已关闭。"; return 0; }
-        profile='{}'
     fi
+    profile=$(reality_fallback_profile "$action") || return 1
     candidate=$(mktemp "$(dirname "$XRAY_CONF")/.config.fallback.XXXXXX") || return 1
     if ! jq --argjson profile "$profile" '
         .inbounds |= map(if .tag=="vless-reality-in" then
@@ -4037,17 +4078,15 @@ reality_fallback_apply() {
 }
 
 reality_fallback_menu() {
-    local choice confirm
+    local choice confirm action
     reality_fallback_explain
     printf '当前回落防护: '; reality_fallback_status || return 1
-    echo "  1. 开启/调整回落防护（上传、下载各 1 KiB/s）"
-    echo "  2. 关闭回落防护"
-    echo "  0. 返回"
-    read -rp "请选择 [0-2]: " choice || return 1
-    case "$choice" in 1|2) ;; *) return 0 ;; esac
-    read -rp "操作将短暂重启本工具箱 Xray，确认继续？[y/N]: " confirm || return 1
+    reality_fallback_options
+    read -rp "请选择 [0-3]: " choice || return 1
+    case "$choice" in 1) action=balanced ;; 2) action=strict ;; 3) action=off ;; *) return 0 ;; esac
+    read -rp "若模式改变将短暂重启本工具箱 Xray，确认继续？[y/N]: " confirm || return 1
     [[ "$confirm" =~ ^[Yy]$ ]] || return 0
-    if [[ "$choice" == 1 ]]; then reality_fallback_apply on; else reality_fallback_apply off; fi
+    reality_fallback_apply "$action"
 }
 
 update_vless_reality() {
@@ -4099,7 +4138,14 @@ update_vless_reality() {
         new_port="$current_port"; new_uuid="$uuid"; new_sni="$current_sni"; new_private="$private"; new_short_id="$short_id"; new_listen="$current_listen"; new_network="$current_network"; new_public="$public"
         case "$choice" in
             1) select_network_mode_for_update "$current_network" || continue; new_listen="$LISTEN_ADDR"; new_network="$NETWORK_MODE" ;;
-            2) ask_xray_port "请输入 VLESS Reality 监听端口" "$current_port" "$current_port" || continue; new_port="$PORT" ;;
+            2)
+                ask_xray_port "请输入 VLESS Reality 监听端口" "$current_port" "$current_port" || continue
+                new_port="$PORT"
+                [[ "$new_port" != "$current_port" ]] || continue
+                echo "[注意] 修改监听端口后，旧端口将不再提供此节点；请确认云防火墙放行新 TCP 端口，并重新导入客户端。"
+                read -rp "确认修改端口？[y/N]: " confirm || continue
+                [[ "$confirm" =~ ^[Yy]$ ]] || continue
+                ;;
             3)
                 echo "当前 Reality SNI: ${current_sni}"
                 select_reality_sni "$current_sni" || continue
@@ -4538,7 +4584,7 @@ deploy_shadowtls() {
 }
 
 deploy_vless_reality() {
-    local vless_port uuid sni short_id reality_sni_choice fallback_profile='{}' fallback_confirm=""
+    local vless_port uuid sni short_id fallback_profile='{}' fallback_choice="" fallback_mode=""
     local REALITY_PRIVATE_KEY="" REALITY_PUBLIC_KEY=""
     if xray_vless_exists; then
         echo -e "${YELLOW}VLESS Reality (Xray) 已存在。请返回并选择“更新”或“删除”。${PLAIN}"; pause; return
@@ -4567,11 +4613,22 @@ deploy_vless_reality() {
     select_reality_sni "" || { echo "已取消 Reality SNI 选择。"; return; }
     sni="$REALITY_SELECTED_SNI"
     reality_fallback_explain
-    read -rp "是否为新节点开启严格回落防护（双向各 1 KiB/s）？[y/N]: " fallback_confirm || return
-    if [[ "$fallback_confirm" =~ ^[Yy]$ ]]; then
-        reality_fallback_supported || { echo "BLOCKED: 核心版本未确认支持回落限速。"; return 1; }
-        fallback_profile=$(reality_fallback_profile) || return 1
+    reality_fallback_options
+    while true; do
+        read -rp "新节点回落防护 [0-3，默认 1]: " fallback_choice || return
+        case "${fallback_choice:-1}" in
+            1) fallback_mode=balanced ;;
+            2) fallback_mode=strict ;;
+            3) fallback_mode=off ;;
+            0) return ;;
+            *) echo "无效选项，请重新选择。"; continue ;;
+        esac
+        break
+    done
+    if [[ "$fallback_mode" != off ]] && ! reality_fallback_supported; then
+        echo "BLOCKED: 核心版本未确认支持回落限速。"; return 1
     fi
+    fallback_profile=$(reality_fallback_profile "$fallback_mode") || return 1
     ask_server_host
     ask_node_name "vless" || return
     if write_xray_vless_config "$LISTEN_ADDR" "$vless_port" "$uuid" "$sni" "$REALITY_PRIVATE_KEY" "$short_id" "$fallback_profile"; then
@@ -4719,21 +4776,48 @@ xray_port_conflict_configured() {
     return 1
 }
 
+# Opt-in, one-shot local selection from a high user-port range (normally below Linux ephemeral ports).
+# The existing config/listener checks are reused. No network scans or firewall writes.
+reality_random_high_port() {
+    local current_port="${1:-}" port low="" high="" candidates
+    command -v shuf >/dev/null 2>&1 && ss -H -lntup >/dev/null 2>&1 || return 1
+    if [[ -r /proc/sys/net/ipv4/ip_local_port_range ]]; then
+        read -r low high </proc/sys/net/ipv4/ip_local_port_range || true
+    fi
+    candidates=$(shuf -i 20000-29999 -n 20) || return 1
+    while IFS= read -r port; do
+        [[ "$port" =~ ^[0-9]{5}$ ]] && (( port >= 20000 && port <= 29999 )) || continue
+        [[ "$port" != "$current_port" ]] || continue
+        if [[ "$low" =~ ^[0-9]+$ && "$high" =~ ^[0-9]+$ ]] && (( port >= low && port <= high )); then continue; fi
+        xray_port_conflict_configured "$port" no && continue
+        port_in_use_by_other_process "$port" "" >/dev/null 2>&1 && continue
+        printf '%s\n' "$port"; return 0
+    done <<<"$candidates"
+    return 1
+}
+
 ask_xray_port() {
     local prompt="$1" default="$2" current_port="${3:-}" input pid
     while true; do
-        read -rp "${prompt} [默认: ${default}]: " input
+        read -rp "${prompt} [默认: ${default}；r=随机高位端口]: " input || return 1
         input=${input:-$default}
+        if [[ "$input" == r || "$input" == R ]]; then
+            if ! input=$(reality_random_high_port "$current_port"); then
+                echo "[提示] 未找到可确认空闲的随机高位端口，请手动输入。"; continue
+            fi
+            printf '已选择端口 %s（请确认云防火墙放行 TCP；不能保证不被全端口扫描）。\n' "$input"
+        fi
+        if [[ ! "$input" =~ ^[0-9]{1,5}$ ]]; then echo -e "${RED}输入无效，请输入 1-65535。${PLAIN}"; continue; fi
+        input=$((10#$input))
         validate_port_number "$input" || { echo -e "${RED}输入无效，请输入 1-65535。${PLAIN}"; continue; }
         if [[ -n "$current_port" && "$input" == "$current_port" ]]; then PORT="$input"; return 0; fi
         if xray_port_conflict_configured "$input" no; then
             echo -e "${RED}[错误] 端口 ${input} 已被现有协议配置占用。${PLAIN}"; continue
         fi
         pid=$(service_main_pid "$XRAY_SERVICE_NAME" 2>/dev/null || true)
-        if port_in_use_by_other_process "$input" "$pid" >/tmp/ss2022-port-conflict.$$ 2>/dev/null; then
-            echo -e "${RED}[错误] 端口 ${input} 已被其他进程占用：${PLAIN}"; cat /tmp/ss2022-port-conflict.$$; rm -f /tmp/ss2022-port-conflict.$$; continue
+        if port_in_use_by_other_process "$input" "$pid" >/dev/null 2>&1; then
+            echo -e "${RED}[错误] 端口 ${input} 已被其他进程占用。${PLAIN}"; continue
         fi
-        rm -f /tmp/ss2022-port-conflict.$$ 2>/dev/null || true
         PORT="$input"; return 0
     done
 }

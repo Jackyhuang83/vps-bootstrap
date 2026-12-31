@@ -109,8 +109,9 @@ jobs:
           printf '%s  %s\n' "$XRAY_SHA256_AMD64" "$work/core.zip" | sha256sum -c -
           unzip -q "$work/core.zip" xray -d "$work"
           chmod 700 "$work/xray"
-          export REALITY_TEST_PROFILE
-          REALITY_TEST_PROFILE=$(reality_fallback_profile)
+          export REALITY_TEST_STRICT REALITY_TEST_BALANCED
+          REALITY_TEST_STRICT=$(reality_fallback_profile strict)
+          REALITY_TEST_BALANCED=$(reality_fallback_profile balanced)
           python3 tests/test-reality-core.py "$work/xray"
 
       - name: Resolver DNS IFS regression (isolated fixture)
