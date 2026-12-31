@@ -3,8 +3,8 @@
 # 项目名称: vps-bootstrap / ss2022.sh
 # 用途    : VPS 代理协议、服务端分流、Realm 端口转发的一体化管理脚本
 # 快捷命令: ss2022（proxy 仅在路径未被其它程序占用时创建）
-# 当前版本: v1.9.2-dev1
-# Reality SNI：从 10 个可信候选有限探测，优先显示最多 5 个 TLS 合规目标；不扫描公网，不依赖 ASN。
+# 当前版本: v1.9.2-dev2
+# Reality SNI：TLS 基础兼容不等于 CDN 安全；可选 Xray 原生回落限速，不扫描公网。
 # Surge VLESS Reality: 支持官方 [Proxy] 文本格式（Surge iOS 6.0.0+ / Mac 6.12.0+）。
 #
 # ┌──────────────────────────── 架构总览 ────────────────────────────┐
@@ -728,7 +728,10 @@
 #   - 默认管理界面仅监听本机；安装路径独立于工具箱完全卸载清理目录。
 #   - 尚未通过 VPS 真实 DNS 记录更新验收；正式稳定版本维持 v1.9.1。
 # [01] 常量与路径
-SCRIPT_VERSION="v1.9.2-dev1"
+# v1.9.2-dev2:
+#   - Reality 回落滥用防护候选：原生均衡/严格/关闭三档，均衡随机参数、可选随机高位端口及内置验收，不改变既有节点身份或分流。
+#   - SNI 候选复用社区名单、官方 CDN 网段识别与同 ASN 优先；尚待真实 Xray 与 VPS 验收。
+SCRIPT_VERSION="v1.9.2-dev2"
 # ----------------------------- 脚本自更新 --------------------------------------
 SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/ss2022.sh"
 SCRIPT_INSTALL_PATH="/usr/local/bin/ss2022"
@@ -3675,7 +3678,7 @@ update_shadowtls() {
 
 
 # Reality SNI: curated, bounded public HTTPS candidate pool.
-# No ASN dependency, IP-range scans, third-party script execution, or service changes here.
+# Bounded public candidate checks; no IP-range scans, downloaded scripts, or service changes.
 # The selected host must be the same for REALITY target, serverNames, and client SNI.
 reality_sni_tls_ok() {
     local report="${1:-}"
@@ -3703,19 +3706,178 @@ reality_sni_probe() {
     return 0
 }
 
-select_reality_sni() {
-    local current="${1:-}" choice="" selected="" offset=0 custom=0 i=0 row="" ms="" host="" idx="" status="已验证"
-    local -a hosts=(addons.mozilla.org www.python.org cwiki.apache.org www.arm.com www.intel.com www.sony.com www.ana.co.jp www.ntu.edu.sg www.epfl.ch www.cathaypacific.com)
-    local -a names=("Mozilla 扩展" "Python 社区" "Apache 文档" "Arm 官网" "Intel 官网" "Sony 官网" "全日空" "南洋理工大学" "洛桑联邦理工" "国泰航空")
-    local -a passed=() sorted=() choices=() choices_names=() choices_ms=()
-    REALITY_SELECTED_SNI=""
-    if [[ -n "$current" ]]; then offset=1; fi
+# Provider feeds are authoritative for their own networks only, not a universal CDN database.
+# Python stdlib ipaddress does CIDR membership; no custom IPv6 math, scanner, key or service.
+reality_sni_screen() {
+    command -v python3 >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 1
+    timeout 35 python3 - "$@" <<'REALITY_SCREEN_PY'
+import concurrent.futures as futures
+import ipaddress
+import json
+import re
+import socket
+import subprocess
+import sys
 
+FEEDS = {
+    "Cloudflare": "https://api.cloudflare.com/client/v4/ips",
+    "Fastly": "https://api.fastly.com/public-ip-list",
+    "CloudFront": "https://ip-ranges.amazonaws.com/ip-ranges.json",
+}
+
+def get_json(url, family=""):
+    cmd = ["curl", "--noproxy", "*", "--proto", "=https", "--connect-timeout", "3",
+           "--max-time", "5", "--max-filesize", "8388608", "-fsS"]
+    if family:
+        cmd.append(family)
+    result = subprocess.run(cmd + [url], capture_output=True, check=True, timeout=6)
+    return json.loads(result.stdout)
+
+def feed(name):
+    try:
+        data = get_json(FEEDS[name])
+        if name == "Cloudflare":
+            if data["success"] is not True:
+                return None
+            v4, v6 = data["result"]["ipv4_cidrs"], data["result"]["ipv6_cidrs"]
+        elif name == "Fastly":
+            v4, v6 = data["addresses"], data["ipv6_addresses"]
+        else:
+            v4 = [p["ip_prefix"] for p in data["prefixes"] if p["service"] == "CLOUDFRONT"]
+            v6 = [p["ipv6_prefix"] for p in data["ipv6_prefixes"] if p["service"] == "CLOUDFRONT"]
+        nets = [ipaddress.ip_network(p, strict=True) for p in v4 + v6]
+        if not v4 or not v6 or not all(n.is_global for n in nets):
+            return None
+        if not all(n.version == 4 for n in nets[:len(v4)]) or not all(n.version == 6 for n in nets[len(v4):]):
+            return None
+        return nets
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+def resolve(host):
+    try:
+        ips = {ipaddress.ip_address(addr[0]) for _, _, _, _, addr in
+               socket.getaddrinfo(host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)}
+        if not ips or any(not a.is_global or a.is_multicast for a in ips):
+            return set()
+        return ips
+    except (OSError, ValueError):
+        return set()
+
+def local_public():
+    try:
+        result = subprocess.run(["ip", "-j", "address", "show", "scope", "global"],
+                                capture_output=True, check=True, timeout=3)
+        return {ipaddress.ip_address(a["local"]) for i in json.loads(result.stdout)
+                for a in i["addr_info"] if a["scope"] == "global"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return set()
+
+def self_asn(family, local_ips):
+    # Public IPinfo self endpoint, no VPS address in query; verify apparent egress is locally assigned.
+    try:
+        d = get_json("https://ipinfo.io/json", family)
+        addr = ipaddress.ip_address(d["ip"])
+        match = re.match(r"^AS([1-9][0-9]*)\b", d["org"])
+        if addr in local_ips and addr.is_global and match:
+            return addr.version, int(match.group(1))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return None
+
+def origin(ip):
+    try:
+        d = get_json("https://stat.ripe.net/data/network-info/data.json?resource=" + str(ip))
+        data = d["data"]
+        if d.get("status") != "ok" or ip not in ipaddress.ip_network(data["prefix"]):
+            return set()
+        return {int(a) for a in data["asns"] if str(a).isdigit() and int(a) > 0}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return set()
+
+def risk(ips, feeds):
+    hits = [name for name, nets in feeds.items() if nets and
+            any(a.version == n.version and a in n for a in ips for n in nets)]
+    if hits:
+        return "CDN:" + ",".join(hits)
+    if not ips or any(nets is None for nets in feeds.values()):
+        return "UNKNOWN"
+    return "CLEAR"
+
+def asn_status(ips, origins, local):
+    # Only call it same when every resolved address has exactly the matching local ASN for its family.
+    if not ips or any(not origins.get(ip) or ip.version not in local for ip in ips):
+        return "ASN_UNKNOWN"
+    if all(origins[ip] == {local[ip.version]} for ip in ips):
+        return "SAME"
+    return "DIFFERENT"
+
+def main(hosts):
+    # Bounded DNS/HTTPS work; no scans of IP subnets. Only public candidate IPs enter RIPEstat queries.
+    hosts = list(dict.fromkeys(hosts))[:12]
+    with futures.ThreadPoolExecutor(max_workers=6) as pool:
+        feed_jobs = {name: pool.submit(feed, name) for name in FEEDS}
+        ip_jobs = {h: pool.submit(resolve, h) for h in hosts}
+        local_ips = local_public()
+        self_jobs = [pool.submit(self_asn, family, local_ips) for family in ("-4", "-6")] if local_ips else []
+        feeds = {n: job.result() for n, job in feed_jobs.items()}
+        resolved = {h: job.result() for h, job in ip_jobs.items()}
+        local = dict(x for job in self_jobs if (x := job.result()) is not None)
+        risks = {h: risk(ips, feeds) for h, ips in resolved.items()}
+        # RIPEstat is optional prioritization, not a prerequisite for the provider feed check.
+        # Bound lookups to 12 addresses total. Larger DNS sets remain ASN_UNKNOWN.
+        ips_to_check = sorted({a for h, ips in resolved.items() if risks[h] == "CLEAR"
+                               for a in ips if a.version in local and a not in local_ips},
+                              key=lambda a: (a.version, int(a)))[:12]
+        origins = dict(zip(ips_to_check, pool.map(origin, ips_to_check)))
+        for host in hosts:
+            print("|".join((host, risks[host], asn_status(resolved[host], origins, local))), flush=True)
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
+REALITY_SCREEN_PY
+}
+
+reality_sni_risk_label() {
+    case "$1" in
+        CDN:*) printf '已知共享 CDN: %s' "${1#CDN:}" ;;
+        CLEAR) printf '三家 CDN 官方网段未命中（非全部 CDN）' ;;
+        *) printf 'CDN 状态未核实' ;;
+    esac
+}
+
+select_reality_sni() {
+    local current="${1:-}" choice="" selected="" offset=0 custom=0 i=0 row="" ms="" host="" idx="" risk="" asn="" rank="" answer="" default_choice=0
+    # Fixed source snapshots: chnnic/Reality-SNI-Check@6508c6262187a99622664cc6c0e86b13b04704de
+    # and meower1/Reality-SNI-finder@161afb3fd468e818257c3e3a34d690d517b353b7 (cwiki.apache.org).
+    # Candidate names are NOT a claim of stability, non-CDN hosting, or compatibility.
+    local -a hosts=(addons.mozilla.org www.python.org cwiki.apache.org www.arm.com www.intel.com www.sony.com www.ana.co.jp www.nus.edu.sg www.ethz.ch www.cathaypacific.com)
+    local -a passed=() sorted=() choices=() choices_ms=() choices_risk=() choices_asn=() screened=("${hosts[@]}")
+    local -A risks=() asns=()
+    REALITY_SELECTED_SNI=""
+    if [[ -n "$current" ]]; then offset=1; screened+=("$current"); fi
+
+    echo ">> 核对社区候选的 DNS / Cloudflare、Fastly、CloudFront 官方网段 / ASN..."
+    echo "[说明] HTTPS 查询公开数据源，IPinfo 自查询仅使用请求出口；不上传本机地址参数或节点凭据。"
+    while IFS='|' read -r host risk asn; do
+        [[ "$host" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ && "$risk" =~ ^(CLEAR|UNKNOWN|CDN:[A-Za-z,]+)$ && "$asn" =~ ^(SAME|DIFFERENT|ASN_UNKNOWN)$ ]] || continue
+        risks["$host"]="$risk"; asns["$host"]="$asn"
+    done < <(reality_sni_screen "${screened[@]}" 2>/dev/null || true)
     if command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
-        echo ">> 当前 VPS：检查 10 个公开 HTTPS 候选（每个最长 4 秒，不扫描 IP 网段）..."
+        echo ">> 检查最多 10 个公开 HTTPS 候选（每个最长 4 秒，不扫描 IP 网段）..."
         for ((i=0; i<${#hosts[@]}; i++)); do
-            if reality_sni_probe "${hosts[i]}"; then
-                passed+=("${REALITY_SNI_PROBE_MS}|${i}")
+            host="${hosts[i]}"; risk="${risks[$host]:-UNKNOWN}"; asn="${asns[$host]:-ASN_UNKNOWN}"
+            if [[ "$risk" == CDN:* ]]; then
+                printf '  排除 %s：%s\n' "$host" "$(reality_sni_risk_label "$risk")"
+                continue
+            fi
+            if reality_sni_probe "$host"; then
+                rank=2
+                if [[ "$risk" == CLEAR ]]; then
+                    rank=1
+                    [[ "$asn" == SAME ]] && rank=0
+                fi
+                passed+=("$rank|${REALITY_SNI_PROBE_MS}|$i")
             fi
         done
     else
@@ -3723,60 +3885,271 @@ select_reality_sni() {
     fi
 
     if (( ${#passed[@]} > 0 )); then
-        mapfile -t sorted < <(printf '%s\n' "${passed[@]}" | LC_ALL=C sort -t'|' -k1,1n -k2,2n)
+        mapfile -t sorted < <(printf '%s\n' "${passed[@]}" | LC_ALL=C sort -t'|' -k1,1n -k2,2n -k3,3n)
         for row in "${sorted[@]:0:5}"; do
-            ms="${row%%|*}"
-            idx="${row#*|}"
-            choices+=("${hosts[idx]}")
-            choices_names+=("${names[idx]}")
-            choices_ms+=("$ms")
+            rank="${row%%|*}"; row="${row#*|}"; ms="${row%%|*}"; idx="${row#*|}"
+            host="${hosts[idx]}"
+            choices+=("$host"); choices_ms+=("$ms")
+            choices_risk+=("${risks[$host]:-UNKNOWN}"); choices_asn+=("${asns[$host]:-ASN_UNKNOWN}")
         done
+        [[ "${choices_risk[0]}" == CLEAR ]] && default_choice=1
     else
-        # A network outage or missing CA store must not silently label an untested host as compatible.
-        status="未验证"
-        choices=("${hosts[@]:0:5}")
-        choices_names=("${names[@]:0:5}")
-        echo "[提示] 当前 VPS 未筛出 TLS 全通过的候选；下列五项仅供备用，不能保证可用。"
+        echo "[提示] 无满足 TLS 且未命中已知 CDN 的候选；不补入未验证站点。"
     fi
-
-    custom=$(($offset+${#choices[@]}+1))
+    (( offset == 1 )) && default_choice=1
+    custom=$((offset+${#choices[@]}+1))
     while true; do
-        echo "请选择 Reality SNI（TLS 1.3 / h2 / X25519 / 证书；ASN 不作为门槛）："
+        echo "请选择 Reality SNI（TLS 1.3 / h2 / X25519 / 证书）："
+        echo "[说明] 已知 CDN 排除，同 ASN 优先；网段未命中不等于无 CDN。DNS 变动需复测。"
+        echo "[隐私] 仅查询公开目标 IP ASN；本机出口 ASN 通过 IPinfo 自查询且本机地址一致才用于排序。"
         if (( offset == 1 )); then
-            echo "  1. 保持当前 SNI: $current"
+            printf '  1. 保持当前 SNI: %s（%s）\n' "$current" "$(reality_sni_risk_label "${risks[$current]:-UNKNOWN}")"
         fi
         for ((i=0; i<${#choices[@]}; i++)); do
-            if [[ "$status" == "已验证" ]]; then
-                printf '  %d. %s（%s，TLS 基础通过，%s ms）\n' "$((i+offset+1))" "${choices[i]}" "${choices_names[i]}" "${choices_ms[i]}"
-            else
-                printf '  %d. %s（%s，未验证）\n' "$((i+offset+1))" "${choices[i]}" "${choices_names[i]}"
-            fi
+            asn="${choices_asn[i]}"
+            case "$asn" in SAME) asn="同 ASN";; DIFFERENT) asn="不同或混合 ASN";; *) asn="ASN 未核实";; esac
+            printf '  %d. %s（TLS 基础通过，%s ms；%s；%s）\n' "$((i+offset+1))" "${choices[i]}" "${choices_ms[i]}" "$(reality_sni_risk_label "${choices_risk[i]}")" "$asn"
         done
         printf '  %d. 自定义域名\n' "$custom"
         echo "  0. 取消"
-        read -rp "请选择 [0-$custom，默认 1]: " choice || return 1
-        choice="${choice:-1}"
+        read -rp "请选择 [0-$custom，默认 $default_choice]: " choice || return 1
+        choice="${choice:-$default_choice}"
         [[ "$choice" == "0" ]] && return 1
         if (( offset == 1 )) && [[ "$choice" == "1" ]]; then
             REALITY_SELECTED_SNI="$current"
             return 0
         fi
-        if [[ "$choice" =~ ^[0-9]+$ ]] && (( 10#$choice > offset && 10#$choice < custom )); then
-            selected="${choices[10#$choice-offset-1]}"
+        if [[ "$choice" =~ ^[0-9]{1,2}$ ]] && (( 10#$choice > offset && 10#$choice < custom )); then
+            idx=$((10#$choice-offset-1)); selected="${choices[idx]}"; risk="${choices_risk[idx]}"
         elif [[ "$choice" == "$custom" ]]; then
             read -rp "请输入 Reality SNI 域名（不含协议/端口）: " selected || return 1
             if [[ ! "$selected" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; then
-                echo "请输入正确的域名（不含 https:// 或端口）。"
-                continue
+                echo "请输入正确的域名（不含 https:// 或端口）。"; continue
             fi
-            echo "[说明] 自定义域名未进入上述兼容性排序；需实际客户端验证。"
+            risk=UNKNOWN
+            while IFS='|' read -r host row asn; do
+                [[ "$host" == "$selected" && "$row" =~ ^(CLEAR|UNKNOWN|CDN:[A-Za-z,]+)$ ]] && risk="$row"
+            done < <(reality_sni_screen "$selected" 2>/dev/null || true)
+            if [[ "$risk" != CDN:* ]] && ! reality_sni_probe "$selected"; then
+                echo "[提示] 自定义域名 TLS 基础未通过。"; risk=UNKNOWN
+            fi
         else
-            echo "无效选项，请重新选择。"
-            continue
+            echo "无效选项，请重新选择。"; continue
+        fi
+        if [[ "$risk" != CLEAR ]]; then
+            printf '[警告] %s；不推荐自动选用。\n' "$(reality_sni_risk_label "$risk")"
+            read -rp "仍要使用该域名？[y/N]: " answer || return 1
+            [[ "$answer" =~ ^[Yy]$ ]] || continue
         fi
         REALITY_SELECTED_SNI="$selected"
         return 0
     done
+}
+
+# Xray v26.3.27 (the pinned toolbox core) was source-verified to implement
+# both native fallback limits. Older/unknown cores are deliberately not assumed to support them.
+reality_fallback_supported() {
+    local v major minor patch
+    v=$(get_xray_version_raw) || return 1
+    [[ "$v" =~ ^([0-9]{1,4})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    patch=$((10#${BASH_REMATCH[3]}))
+    (( major > 26 || (major == 26 && (minor > 3 || (minor == 3 && patch >= 27))) ))
+}
+
+reality_fallback_profile() {
+    local mode="${1:-balanced}" up down ua da ub db
+    case "$mode" in
+        off) printf '{}\n'; return 0 ;;
+        strict)
+            # Explicit opt-in: a uniform 1 KiB/s rate creates an identifiable feature.
+            jq -cn '{limitFallbackUpload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024},
+                limitFallbackDownload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}}'
+            ;;
+        balanced)
+            # Not secret/random key generation: bounded per-node parameters saved once in the native config.
+            # The two directions each receive independent threshold and burst draws, in whole KiB.
+            up=$(( (16 + RANDOM % 17) * 1024 ))
+            down=$(( (32 + RANDOM % 33) * 1024 ))
+            ua=$(( (64 + RANDOM % 65) * 1024 ))
+            da=$(( (64 + RANDOM % 65) * 1024 ))
+            ub=$(( (64 + RANDOM % 65) * 1024 ))
+            db=$(( (64 + RANDOM % 65) * 1024 ))
+            jq -cn --argjson up "$up" --argjson down "$down" --argjson ua "$ua" --argjson da "$da" --argjson ub "$ub" --argjson db "$db" '{
+              limitFallbackUpload:{afterBytes:$ua,bytesPerSec:$up,burstBytesPerSec:$ub},
+              limitFallbackDownload:{afterBytes:$da,bytesPerSec:$down,burstBytesPerSec:$db}}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Classify from the native settings, without adding private metadata or re-randomizing on every update.
+reality_fallback_mode_json() {
+    jq -r '
+      def kib_between($lo;$hi): type=="number" and .>=($lo*1024) and .<=($hi*1024) and (. % 1024 == 0);
+      def balanced($lo;$hi): type=="object" and keys==["afterBytes","burstBytesPerSec","bytesPerSec"] and
+        (.bytesPerSec|kib_between($lo;$hi)) and (.afterBytes|kib_between(64;128)) and (.burstBytesPerSec|kib_between(64;128));
+      if .=={} then "off"
+      elif .=={limitFallbackUpload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024},
+        limitFallbackDownload:{afterBytes:0,bytesPerSec:1024,burstBytesPerSec:1024}} then "strict"
+      elif type=="object" and keys==["limitFallbackDownload","limitFallbackUpload"] and
+        (.limitFallbackUpload|balanced(16;32)) and (.limitFallbackDownload|balanced(32;64)) then "balanced"
+      else "custom" end' <<<"$1"
+}
+
+reality_fallback_read() {
+    [[ -f "$XRAY_CONF" && ! -L "$XRAY_CONF" ]] || return 1
+    jq -ce '
+        [.inbounds[]? | select(.tag=="vless-reality-in")] |
+        if length != 1 or .[0].protocol != "vless" or .[0].streamSettings.security != "reality"
+            or (.[0].streamSettings.realitySettings | type) != "object"
+        then error("not a unique managed Reality inbound")
+        else .[0].streamSettings.realitySettings | with_entries(select(.key == "limitFallbackUpload" or .key == "limitFallbackDownload")) end
+    ' "$XRAY_CONF" 2>/dev/null
+}
+
+reality_fallback_status() {
+    local current
+    current=$(reality_fallback_read) || { echo "UNKNOWN"; return 1; }
+    reality_fallback_status_json "$current"
+}
+
+reality_fallback_status_json() {
+    local mode
+    mode=$(reality_fallback_mode_json "$1") || return 1
+    jq -r --arg mode "$mode" '
+        def rate: if type=="object" then .bytesPerSec // 0 else 0 end;
+        ((.limitFallbackUpload | rate)) as $up | ((.limitFallbackDownload | rate)) as $down |
+        if ($up|type)!="number" or ($down|type)!="number" then "UNKNOWN"
+        elif $up>0 and $down>0 then "ON ("+$mode+", upload="+($up|tostring)+" B/s, download="+($down|tostring)+" B/s)"
+        elif $up==0 and $down==0 then "OFF"
+        else "PARTIAL" end
+    ' <<<"$1"
+}
+
+reality_fallback_explain() {
+    echo "[说明] Xray 原生限速仅针对未通过 Reality 验证的回落连接，不是总流量上限。"
+    echo "[注意] 均衡参数随机化降低统一固定参数风险，但任何回落限速都可能产生协议特征。"
+    echo "[注意] 上游优先建议同 ASN 的非共享 CDN 目标；多连接仍可累积，不保证阻止 DDoS。"
+}
+
+reality_fallback_options() {
+    echo "  1. 均衡防护（推荐，上传 16–32 / 下载 32–64 KiB/s；随机参数）"
+    echo "  2. 严格防护（上传、下载各 1 KiB/s；特征明显）"
+    echo "  3. 关闭回落防护"
+    [[ "${1:-}" == verify ]] && echo "  4. 一键验收（只读，不重启、不修改节点）"
+    echo "  0. 返回"
+}
+
+reality_fallback_apply() {
+    local action="$1" current profile candidate expected current_mode
+    # Preserve the earlier candidate's internal on=严格 alias.
+    [[ "$action" == on ]] && action=strict
+    case "$action" in balanced|strict|off) ;; *) return 1 ;; esac
+    [[ -f "$XRAY_CONF" && ! -L "$XRAY_CONF" ]] || { echo "BLOCKED: 未找到本工具箱常规配置文件。"; return 1; }
+    expected=$(sha256sum "$XRAY_CONF") || return 1
+    expected="${expected%% *}"
+    current=$(reality_fallback_read) || { echo "BLOCKED: 未找到唯一的本工具箱 Reality 入口。"; return 1; }
+    [[ -x "$XRAY_BIN" ]] && service_exists "$XRAY_SERVICE_NAME" && service_is_active "$XRAY_SERVICE_NAME" || {
+        echo "BLOCKED: 本工具箱 Xray 未运行，不自动注册或启动其他服务。"; return 1;
+    }
+    if [[ "$action" != off ]]; then
+        reality_fallback_supported || { echo "BLOCKED: 未确认该核心支持原生回落限速，请先检查组件版本。"; return 1; }
+        current_mode=$(reality_fallback_mode_json "$current") || return 1
+        if [[ "$current_mode" == "$action" ]]; then
+            echo "PASS: 已启用该防护模式，保留原参数，不重启。"; return 0
+        fi
+    else
+        [[ "$current" != "{}" ]] || { echo "PASS: 回落防护已关闭。"; return 0; }
+    fi
+    profile=$(reality_fallback_profile "$action") || return 1
+    candidate=$(mktemp "$(dirname "$XRAY_CONF")/.config.fallback.XXXXXX") || return 1
+    if ! jq --argjson profile "$profile" '
+        .inbounds |= map(if .tag=="vless-reality-in" then
+          .streamSettings.realitySettings |= (del(.limitFallbackUpload,.limitFallbackDownload) + $profile)
+        else . end)
+    ' "$XRAY_CONF" > "$candidate" 2>/dev/null; then
+        rm -f "$candidate"; echo "BLOCKED: 无法生成候选配置。"; return 1
+    fi
+    # Existing transaction helper tests and restarts only the managed Xray service.
+    xray_commit_config_candidate "$candidate" "$expected" || return 1
+    echo "PASS: 回落防护配置已切换；节点身份、其他协议与分流字段保持不变。"
+    reality_fallback_status
+}
+
+# Compare non-fallback configuration fields without printing the configuration or its digest.
+reality_fallback_other_fields() {
+    local canonical
+    canonical=$(jq -ceS '.inbounds |= map(if .tag=="vless-reality-in" then
+       .streamSettings.realitySettings |= del(.limitFallbackUpload,.limitFallbackDownload)
+       else . end)' "$XRAY_CONF" 2>/dev/null) || return 1
+    printf '%s' "$canonical" | sha256sum
+}
+
+reality_fallback_verify() {
+    local expected="${1:-}" current mode port pid listeners
+    current=$(reality_fallback_read) || { echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_NO_MANAGED_REALITY"; return 1; }
+    mode=$(reality_fallback_mode_json "$current") || return 1
+    echo "FALLBACK_MODE=$mode"
+    reality_fallback_status_json "$current" || return 1
+    case "$mode" in balanced|strict|off) ;; *) echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_CUSTOM_MODE"; return 1 ;; esac
+    if [[ -n "$expected" && "$mode" != "$expected" ]]; then
+        echo "VPS_CONFIG_ACCEPTANCE=FAIL_MODE_MISMATCH"; return 1
+    fi
+    if [[ ! -x "$XRAY_BIN" ]] || ! service_exists "$XRAY_SERVICE_NAME" || ! service_is_active "$XRAY_SERVICE_NAME"; then
+        echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_SERVICE"; return 1
+    fi
+    if [[ "$mode" != off ]] && ! reality_fallback_supported; then
+        echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_CORE"; return 1
+    fi
+    if ! "$XRAY_BIN" run -test -format json -config "$XRAY_CONF" >/dev/null 2>&1; then
+        echo "VPS_CONFIG_ACCEPTANCE=FAIL_CONFIG"; return 1
+    fi
+    echo "XRAY_CONFIG_TEST=PASS"
+    echo "XRAY_SERVICE=ACTIVE"
+    port=$(get_xray_vless_port) || return 1
+    validate_port_number "$port" || { echo "VPS_CONFIG_ACCEPTANCE=FAIL_PORT"; return 1; }
+    pid=$(service_main_pid "$XRAY_SERVICE_NAME" 2>/dev/null || true)
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || ! listeners=$(ss -H -lntup 2>/dev/null); then
+        echo "VPS_CONFIG_ACCEPTANCE=PARTIAL_LISTENER_UNKNOWN"; return 1
+    fi
+    if ! awk -v p="$port" -v pid="$pid" '
+      $1=="tcp" && $2=="LISTEN" && $5 ~ (":" p "$") && index($0,"pid=" pid ","){ok=1}
+      END{exit !ok}' <<<"$listeners"; then
+        echo "VPS_CONFIG_ACCEPTANCE=FAIL_MANAGED_LISTENER"; return 1
+    fi
+    echo "XRAY_LISTENER=PASS"
+    if reality_random_high_port >/dev/null 2>&1; then
+        echo "RANDOM_PORT_CHECK=PASS_NOT_APPLIED"
+    else
+        echo "RANDOM_PORT_CHECK=UNAVAILABLE_NOT_APPLIED"
+    fi
+    echo "VPS_CONFIG_ACCEPTANCE=PASS"
+    echo "[说明] 仅本机配置/服务/监听验收；仍需原客户端实际连接及流量观察。"
+}
+
+reality_fallback_menu() {
+    local choice confirm action old_fields new_fields
+    reality_fallback_explain
+    printf '当前回落防护: '; reality_fallback_status || return 1
+    reality_fallback_options verify
+    read -rp "请选择 [0-4]: " choice || return 1
+    case "$choice" in
+        1) action=balanced ;; 2) action=strict ;; 3) action=off ;;
+        4) reality_fallback_verify; return $? ;;
+        *) return 0 ;;
+    esac
+    read -rp "若模式改变将短暂重启本工具箱 Xray，确认继续？[y/N]: " confirm || return 1
+    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+    old_fields=$(reality_fallback_other_fields) || { echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_CONFIG"; return 1; }
+    reality_fallback_apply "$action" || { echo "VPS_CONFIG_ACCEPTANCE=FAIL_APPLY"; return 1; }
+    new_fields=$(reality_fallback_other_fields) || return 1
+    if [[ "$old_fields" != "$new_fields" ]]; then
+        echo "VPS_CONFIG_ACCEPTANCE=BLOCKED_OTHER_FIELDS_CHANGED"; return 1
+    fi
+    echo "OTHER_FIELDS=UNCHANGED"
+    reality_fallback_verify "$action"
 }
 
 update_vless_reality() {
@@ -3822,12 +4195,20 @@ update_vless_reality() {
         echo "  4. 修改服务器地址/域名"
         echo "  5. 重新生成 UUID / Reality Key / Short ID"
         echo "  6. 查看当前节点配置"
+        echo "  7. Reality 回落流量防护"
         echo "  0. 返回"
-        read -rp "请选择 [0-6]: " choice
+        read -rp "请选择 [0-7]: " choice
         new_port="$current_port"; new_uuid="$uuid"; new_sni="$current_sni"; new_private="$private"; new_short_id="$short_id"; new_listen="$current_listen"; new_network="$current_network"; new_public="$public"
         case "$choice" in
             1) select_network_mode_for_update "$current_network" || continue; new_listen="$LISTEN_ADDR"; new_network="$NETWORK_MODE" ;;
-            2) ask_xray_port "请输入 VLESS Reality 监听端口" "$current_port" "$current_port" || continue; new_port="$PORT" ;;
+            2)
+                ask_xray_port "请输入 VLESS Reality 监听端口" "$current_port" "$current_port" || continue
+                new_port="$PORT"
+                [[ "$new_port" != "$current_port" ]] || continue
+                echo "[注意] 修改监听端口后，旧端口将不再提供此节点；请确认云防火墙放行新 TCP 端口，并重新导入客户端。"
+                read -rp "确认修改端口？[y/N]: " confirm || continue
+                [[ "$confirm" =~ ^[Yy]$ ]] || continue
+                ;;
             3)
                 echo "当前 Reality SNI: ${current_sni}"
                 select_reality_sni "$current_sni" || continue
@@ -3841,6 +4222,7 @@ update_vless_reality() {
                 new_private="$REALITY_PRIVATE_KEY"; new_public="$REALITY_PUBLIC_KEY"; new_uuid=$("$XRAY_BIN" uuid 2>/dev/null | head -n1); new_short_id=$(openssl rand -hex 8) || continue
                 ;;
             6) view_vless_config; pause; continue ;;
+            7) reality_fallback_menu; pause; continue ;;
             0) return ;;
             *) continue ;;
         esac
@@ -4265,7 +4647,7 @@ deploy_shadowtls() {
 }
 
 deploy_vless_reality() {
-    local vless_port uuid sni short_id reality_sni_choice
+    local vless_port uuid sni short_id fallback_profile='{}' fallback_choice="" fallback_mode=""
     local REALITY_PRIVATE_KEY="" REALITY_PUBLIC_KEY=""
     if xray_vless_exists; then
         echo -e "${YELLOW}VLESS Reality (Xray) 已存在。请返回并选择“更新”或“删除”。${PLAIN}"; pause; return
@@ -4293,9 +4675,26 @@ deploy_vless_reality() {
     short_id=$(openssl rand -hex 8) || { echo -e "${RED}[错误] Short ID 生成失败。${PLAIN}"; pause; return; }
     select_reality_sni "" || { echo "已取消 Reality SNI 选择。"; return; }
     sni="$REALITY_SELECTED_SNI"
+    reality_fallback_explain
+    reality_fallback_options
+    while true; do
+        read -rp "新节点回落防护 [0-3，默认 1]: " fallback_choice || return
+        case "${fallback_choice:-1}" in
+            1) fallback_mode=balanced ;;
+            2) fallback_mode=strict ;;
+            3) fallback_mode=off ;;
+            0) return ;;
+            *) echo "无效选项，请重新选择。"; continue ;;
+        esac
+        break
+    done
+    if [[ "$fallback_mode" != off ]] && ! reality_fallback_supported; then
+        echo "BLOCKED: 核心版本未确认支持回落限速。"; return 1
+    fi
+    fallback_profile=$(reality_fallback_profile "$fallback_mode") || return 1
     ask_server_host
     ask_node_name "vless" || return
-    if write_xray_vless_config "$LISTEN_ADDR" "$vless_port" "$uuid" "$sni" "$REALITY_PRIVATE_KEY" "$short_id"; then
+    if write_xray_vless_config "$LISTEN_ADDR" "$vless_port" "$uuid" "$sni" "$REALITY_PRIVATE_KEY" "$short_id" "$fallback_profile"; then
         save_mode_state "vless" "$(jq -n --arg host "$SERVER_HOST" --arg network "$NETWORK_MODE" --arg public_key "$REALITY_PUBLIC_KEY" --arg name "$NODE_NAME" '{host:$host,network:$network,public_key:$public_key,core:"xray",name:$name}')" || true
         apply_routing_config >/dev/null 2>&1 || echo -e "${YELLOW}[提示] VLESS 已部署，但现有分流配置未能自动应用。${PLAIN}"
         echo -e "${GREEN}✔ VLESS Reality (Xray) 部署成功。${PLAIN}"
@@ -4440,61 +4839,125 @@ xray_port_conflict_configured() {
     return 1
 }
 
+# Opt-in, one-shot local selection from a high user-port range (normally below Linux ephemeral ports).
+# The existing config/listener checks are reused. No network scans or firewall writes.
+reality_random_high_port() {
+    local current_port="${1:-}" port low="" high="" candidates
+    command -v shuf >/dev/null 2>&1 && ss -H -lntup >/dev/null 2>&1 || return 1
+    if [[ -r /proc/sys/net/ipv4/ip_local_port_range ]]; then
+        read -r low high </proc/sys/net/ipv4/ip_local_port_range || true
+    fi
+    candidates=$(shuf -i 20000-29999 -n 20) || return 1
+    while IFS= read -r port; do
+        [[ "$port" =~ ^[0-9]{5}$ ]] && (( port >= 20000 && port <= 29999 )) || continue
+        [[ "$port" != "$current_port" ]] || continue
+        if [[ "$low" =~ ^[0-9]+$ && "$high" =~ ^[0-9]+$ ]] && (( port >= low && port <= high )); then continue; fi
+        xray_port_conflict_configured "$port" no && continue
+        port_in_use_by_other_process "$port" "" >/dev/null 2>&1 && continue
+        printf '%s\n' "$port"; return 0
+    done <<<"$candidates"
+    return 1
+}
+
 ask_xray_port() {
     local prompt="$1" default="$2" current_port="${3:-}" input pid
     while true; do
-        read -rp "${prompt} [默认: ${default}]: " input
+        read -rp "${prompt} [默认: ${default}；r=随机高位端口]: " input || return 1
         input=${input:-$default}
+        if [[ "$input" == r || "$input" == R ]]; then
+            if ! input=$(reality_random_high_port "$current_port"); then
+                echo "[提示] 未找到可确认空闲的随机高位端口，请手动输入。"; continue
+            fi
+            printf '已选择端口 %s（请确认云防火墙放行 TCP；不能保证不被全端口扫描）。\n' "$input"
+        fi
+        if [[ ! "$input" =~ ^[0-9]{1,5}$ ]]; then echo -e "${RED}输入无效，请输入 1-65535。${PLAIN}"; continue; fi
+        input=$((10#$input))
         validate_port_number "$input" || { echo -e "${RED}输入无效，请输入 1-65535。${PLAIN}"; continue; }
         if [[ -n "$current_port" && "$input" == "$current_port" ]]; then PORT="$input"; return 0; fi
         if xray_port_conflict_configured "$input" no; then
             echo -e "${RED}[错误] 端口 ${input} 已被现有协议配置占用。${PLAIN}"; continue
         fi
         pid=$(service_main_pid "$XRAY_SERVICE_NAME" 2>/dev/null || true)
-        if port_in_use_by_other_process "$input" "$pid" >/tmp/ss2022-port-conflict.$$ 2>/dev/null; then
-            echo -e "${RED}[错误] 端口 ${input} 已被其他进程占用：${PLAIN}"; cat /tmp/ss2022-port-conflict.$$; rm -f /tmp/ss2022-port-conflict.$$; continue
+        if port_in_use_by_other_process "$input" "$pid" >/dev/null 2>&1; then
+            echo -e "${RED}[错误] 端口 ${input} 已被其他进程占用。${PLAIN}"; continue
         fi
-        rm -f /tmp/ss2022-port-conflict.$$ 2>/dev/null || true
         PORT="$input"; return 0
     done
 }
 
+# Commit a candidate for this dedicated Xray service. The candidate must be in
+# the same directory for atomic replacement. Existing config is preserved on failure.
+xray_commit_config_candidate() {
+    local candidate="$1" expected="${2:-}" backup="" actual="" had_old=0
+    if [[ ! -f "$candidate" || -L "$candidate" || -L "$XRAY_CONF" ]]; then
+        rm -f "$candidate"; echo "BLOCKED: 非常规配置文件。"; return 1
+    fi
+    if ! chown root:"$XRAY_GROUP" "$candidate" || ! chmod 640 "$candidate" ||
+       ! "$XRAY_BIN" run -test -format json -config "$candidate" >/dev/null 2>&1; then
+        rm -f "$candidate"; echo "BLOCKED: Xray 候选配置校验失败，原配置未变。"; return 1
+    fi
+    if [[ -n "$expected" ]]; then
+        actual=$(sha256sum "$XRAY_CONF") || actual=""
+        if [[ "${actual%% *}" != "$expected" ]]; then
+            rm -f "$candidate"; echo "BLOCKED: 配置已变化，请重新打开菜单。"; return 1
+        fi
+    fi
+    if [[ -f "$XRAY_CONF" ]]; then
+        had_old=1
+        backup=$(mktemp "$(dirname "$XRAY_CONF")/.config.rollback.XXXXXX") || { rm -f "$candidate"; return 1; }
+        if ! cp -p "$XRAY_CONF" "$backup"; then rm -f "$candidate" "$backup"; return 1; fi
+    fi
+    if ! mv -f "$candidate" "$XRAY_CONF"; then rm -f "$candidate" "$backup"; return 1; fi
+    if service_restart "$XRAY_SERVICE_NAME" >/dev/null 2>&1; then
+        sleep 2
+        if service_is_active "$XRAY_SERVICE_NAME"; then
+            rm -f "$backup"
+            echo "PASS: Xray 配置已校验，专用服务处于运行状态。"
+            return 0
+        fi
+    fi
+    echo "FAIL: Xray 未保持运行，正在恢复原配置。"
+    if (( had_old )); then
+        if mv -f "$backup" "$XRAY_CONF" && service_restart "$XRAY_SERVICE_NAME" >/dev/null 2>&1; then
+            sleep 2
+            if service_is_active "$XRAY_SERVICE_NAME"; then echo "ROLLBACK_PASS"; return 1; fi
+        fi
+        echo "ROLLBACK_FAILED: 请通过控制台检查专用 Xray 服务。"; return 1
+    fi
+    service_stop "$XRAY_SERVICE_NAME" >/dev/null 2>&1 || true
+    rm -f "$XRAY_CONF"
+    echo "ROLLBACK_NEW_CONFIG_REMOVED"
+    return 1
+}
+
 write_xray_vless_config() {
-    local listen="$1" port="$2" uuid="$3" sni="$4" private="$5" short_id="$6" candidate backup="" had_old=0
-    local conf_dir
+    local listen="$1" port="$2" uuid="$3" sni="$4" private="$5" short_id="$6" candidate
+    local conf_dir profile="${7:-}" expected=""
+    if [[ -f "$XRAY_CONF" ]]; then
+        expected=$(sha256sum "$XRAY_CONF") || return 1
+        expected="${expected%% *}"
+        # Preserve current protection during any unrelated node update.
+        [[ -n "$profile" ]] || profile=$(reality_fallback_read) || return 1
+    fi
+    [[ -n "$profile" ]] || profile='{}'
+    if [[ "$profile" != '{}' ]] && ! reality_fallback_supported; then
+        echo "BLOCKED: 未确认当前 Xray 支持已有回落防护配置。"; return 1
+    fi
     conf_dir=$(dirname "$XRAY_CONF")
     mkdir -p "$conf_dir" || return 1
     chown root:"$XRAY_GROUP" "$conf_dir" 2>/dev/null || true
     chmod 750 "$conf_dir"
     candidate=$(mktemp "${conf_dir}/config.tmp.json.XXXXXX") || return 1
-    jq -n --arg listen "$listen" --argjson port "$port" --arg uuid "$uuid" --arg sni "$sni" --arg private "$private" --arg sid "$short_id" '{
+    jq -n --arg listen "$listen" --argjson port "$port" --arg uuid "$uuid" --arg sni "$sni" --arg private "$private" --arg sid "$short_id" --argjson fallback "$profile" '{
       log:{loglevel:"warning"},
       inbounds:[{
         listen:$listen, port:$port, protocol:"vless", tag:"vless-reality-in",
         settings:{clients:[{id:$uuid,flow:"xtls-rprx-vision"}],decryption:"none"},
-        streamSettings:{network:"tcp",security:"reality",realitySettings:{show:false,dest:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}}
+        streamSettings:{network:"tcp",security:"reality",realitySettings:({show:false,dest:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$private,shortIds:[$sid]} + $fallback)}
       }],
       outbounds:[{protocol:"freedom",tag:"direct"}]
     }' > "$candidate" || { rm -f "$candidate"; return 1; }
-    chown root:"$XRAY_GROUP" "$candidate" 2>/dev/null || true
-    chmod 640 "$candidate"
-    echo -e "${YELLOW}>> 校验新 Xray 配置...${PLAIN}"
-    if ! "$XRAY_BIN" run -test -format json -config "$candidate"; then
-        echo -e "${RED}[错误] 新 Xray 配置未通过测试，原配置保持不变。${PLAIN}"; rm -f "$candidate"; return 1
-    fi
-    if [[ -f "$XRAY_CONF" ]]; then
-        had_old=1; backup=$(mktemp "$(dirname "$XRAY_CONF")/config.rollback.json.XXXXXX") || { rm -f "$candidate"; return 1; }; cp -a "$XRAY_CONF" "$backup"
-    fi
-    mv -f "$candidate" "$XRAY_CONF" || { rm -f "$candidate" "$backup"; return 1; }
-    chown root:"$XRAY_GROUP" "$XRAY_CONF"; chmod 640 "$XRAY_CONF"
-    if ! service_restart "$XRAY_SERVICE_NAME"; then
-        echo -e "${RED}[错误] Xray 新配置启动失败，正在回滚...${PLAIN}"
-        if [[ $had_old -eq 1 && -f "$backup" ]]; then mv -f "$backup" "$XRAY_CONF"; chown root:"$XRAY_GROUP" "$XRAY_CONF"; chmod 640 "$XRAY_CONF"; service_restart "$XRAY_SERVICE_NAME" || true; else rm -f "$XRAY_CONF"; fi
-        service_log_tail "$XRAY_SERVICE_NAME" 30 || true
-        return 1
-    fi
-    rm -f "$backup"
-    echo -e "${GREEN}✔ Xray 配置已校验并安全切换。${PLAIN}"
+    xray_commit_config_candidate "$candidate" "$expected"
 }
 
 ensure_snell_user() {
@@ -15026,6 +15489,17 @@ main() {
 # CI / smoke test can load the function library without entering the interactive UI.
 # Normal users never need to set this variable.
 if [[ "${SS2022_LIB_ONLY:-0}" != "1" ]]; then
-    main
+    case "${1:-}" in
+        --reality-check|--reality-verify)
+            check_root
+            detect_platform || exit 1
+            if [[ "$1" == --reality-check ]]; then
+                reality_fallback_menu
+            else
+                reality_fallback_verify
+            fi
+            ;;
+        *) main ;;
+    esac
 fi
 
