@@ -4,7 +4,7 @@
 
 当前正式版本：**v1.9.1**
 
-当前开发版本：**v1.9.2-dev2**（Reality 回落流量防护及 DDNS-go 集成候选；尚待 VPS 实机验收）
+当前开发版本：**v1.9.2-dev3**（HY2 无域名自签与 NAT 公网端口，尚待公网及 Surge 实机验收）
 
 项目以单一交互式 Bash 脚本 `ss2022.sh` 为入口，整合 **SS2022、SS2022 + ShadowTLS v3、VLESS Reality、Snell v5**，并提供 WARP 出口、链式落地、规则分流、Realm L4 端口转发、组件管理、服务器工具、服务器测试与脚本自更新。
 
@@ -63,14 +63,14 @@ IPv4-only VPS 上的 WARP Local Proxy 只提供本机 SOCKS5，不会给 Snell �
 
 ---
 
-## HY2（Hysteria 2）开发版：v1.9.1-dev12
+## HY2（Hysteria 2）开发版 v1.9.2-dev3
 
 通过「协议管理 → 6. Hysteria 2（HY2 / QUIC-UDP）」部署，使用 Hysteria 官方 v2.13.0 独立核心（固定 SHA256 校验），基于 QUIC/UDP、TLS 加密与密码认证。首期仅开放 Debian / Ubuntu + systemd、amd64/arm64。
 
 - 支持 IPv4-only、IPv6-only、双栈独立监听；不修改现有 sing-box、Xray、Snell、Realm 和全局网络设置。
 - 提供部署、修改监听端口/地址族/TLS 域名/密码、查看配置、删除、运行日志与重启。
 - 生成 Surge Hysteria 2 配置及 `hysteria2://` URI。Surge 官方支持最低 iOS 5.8、macOS 5.4；默认不启用实验性混淆和端口跳跃。
-- 使用官方 ACME HTTP-01：需要域名 A/AAAA 能从公网解析至 VPS；服务器 TCP/80 与云平台防火墙必须允许证书验证；客户端连接需开放 HY2 UDP 端口（默认 34443）。不使用不安全 TLS 证书跳过选项。
+- 新建节点默认使用官方核心生成自签证书，客户端固定 SHA-256 指纹。选项 2 保留域名 ACME HTTP-01，原有域名节点不会被自动迁移。
 - CI 通过也不代表真实 VPS 已完成证书签发和客户端 QUIC 握手。首次部署需单独进行实机连通验收。
 
 官方文档：[Hysteria 2](https://v2.hysteria.network/docs/advanced/Full-Server-Config/) · [Surge Hysteria 2](https://manual.nssurge.com/policies/hysteria2.html)。
@@ -275,7 +275,14 @@ ShadowTLS 主要用于增加 TLS-like 流量特征与主动探测抵抗能力，
 
 **首阶段支持范围：** Debian / Ubuntu + systemd；支持 IPv4、IPv6-only、双栈 UDP 监听。操作包括部署、更新地址族 / UDP 端口 / 域名 / 密码、删除、查看 Surge / 通用 HY2 URI 节点参数，以及日志、状态、重启。默认不启用端口跳跃或额外混淆；后续可在客户端版本验证后扩展。该阶段不做 VPS 服务端链式分流，分流仍由 Surge 或已有协议管理。
 
-**证书约束：** 必须提供指向 VPS 的真实域名，官方 ACME HTTP-01 自动获取受信任 TLS 证书（需要 TCP/80 可入站，IPv6-only 使用 IPv6 监听）；需自行放行所选 **UDP 端口**。Cloudflare 代理 DNS（橙云）不能替代对 HY2 UDP 入站的直达；建议使用灰云（DNS only）的 HY2 专属子域名。为安全起见，不提供 `skip-cert-verify` 作为部署默认值。未获得证书前不能认为节点可用。
+### NAT 无域名部署
+
+1. 打开「1 协议管理 → 6 Hysteria 2 → 1 部署」。IPv4 NAT 选 1，再回车选默认自签证书。
+2. 从供应商面板选择已分配的 UDP 端口。未重映射时，将该端口填为本机监听端口，公网端口回车即可。重映射时分别填写内部端口和外部端口。入口地址填写面板公网 IP，不带端口。无需设置 DNS 或开放 TCP 80/443。
+3. 仅在自己的终端确认显示配置。复制 Surge 行至私有配置，保留 `server-cert-fingerprint-sha256`。官方 HY2 URI 将 `insecure=1` 和 `pinSHA256` 配对使用，导入后须核对指纹。会丢弃指纹的客户端不要使用该 URI。请勿分享终端截图或导出内容。
+4. 「4 查看当前节点参数 → 7」可再次查看。「更新 → 5」调整入口或映射，无需重启。已有域名节点保留 ACME，需独立保障域名解析及公网 TCP 80 验证，UDP 端口独立放行。
+
+自签模式复用官方 `hysteria cert`，证书默认有效期 365 天。更改密码、地址或监听端口不会重新生成证书。通过「更新 → 3」查看到期日。请在到期前安排维护窗口，备份受保护的本机配置和密钥后，通过 HY2 删除及重新部署换证，同步更新全部客户端凭证和指纹。不要使用全局卸载。若已装核心缺少 cert 子命令，流程停止并保留现有安装。
 
 **Surge 兼容：** iOS 5.8.0+，Mac 5.4.0+；标准示例：
 

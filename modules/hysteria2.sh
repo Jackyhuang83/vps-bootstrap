@@ -69,29 +69,87 @@ hy2_port_free() {
     [[ "$port" == "$previous" && -n "$previous" ]] && return 0
     command -v ss >/dev/null 2>&1 || { echo "[错误] 缺少 ss，不能检查 UDP 端口。"; return 1; }
     local sockets
-    sockets=$(ss -H -lunp) || { echo "[错误] UDP 监听端口检查失败。"; return 1; }
-    if awk -v p="$port" '{a=$5; sub(/^.*:/,"",a); if(a==p) found=1} END{exit !found}' <<< "$sockets"; then
+    sockets=$(ss -H -lun) || { echo "[错误] UDP 监听端口检查失败。"; return 1; }
+    if awk -v p="$port" '{a=$4; sub(/^.*:/,"",a); if(a==p) found=1} END{exit !found}' <<< "$sockets"; then
         echo "[错误] UDP 端口 $port 已被占用（HY2 独立 UDP 监听）。"
         return 1
     fi
     return 0
 }
 
+# A nonempty domain selects the existing ACME path. Local TLS uses only
+# this project's dedicated directory. Never silently replace a pinned key.
+hy2_tls_owned() {
+    local dir="$HY2_CONF_DIR/pinned"
+    [[ ! -L "$HY2_CONF_DIR" && -d "$dir" && ! -L "$dir" && -f "$dir/.managed" && ! -L "$dir/.managed" ]]
+}
+
+hy2_pin() {
+    local dir="$HY2_CONF_DIR/pinned" fp cert_pub key_pub
+    hy2_tls_owned || return 1
+    [[ -f "$dir/server.crt" && ! -L "$dir/server.crt" &&
+       -f "$dir/server.key" && ! -L "$dir/server.key" ]] || return 1
+    openssl x509 -in "$dir/server.crt" -checkend 0 -noout >/dev/null 2>&1 || return 1
+    cert_pub=$(openssl x509 -in "$dir/server.crt" -pubkey -noout 2>/dev/null) || return 1
+    key_pub=$(openssl pkey -in "$dir/server.key" -passin pass: -pubout 2>/dev/null) || return 1
+    [[ -n "$cert_pub" && "$key_pub" == "$cert_pub" ]] || return 1
+    fp=$(openssl x509 -in "$dir/server.crt" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    fp=${fp#*=}
+    fp=${fp//:/}
+    [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+    printf '%s' "${fp,,}"
+}
+
+hy2_new_tls() (
+    umask 077
+    local dir="$HY2_CONF_DIR/pinned" tmp
+    hy2_managed && [[ -d "$HY2_CONF_DIR" && ! -L "$HY2_CONF_DIR" &&
+        ! -e "$dir" && ! -L "$dir" ]] || return 1
+    tmp=$(mktemp -d "$HY2_CONF_DIR/.hy2-cert.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    "$HY2_BIN" cert --host "$1" --cert "$tmp/server.crt" --key "$tmp/server.key" \
+        --disable-update-check >/dev/null 2>&1 || return 1
+    touch "$tmp/.managed" &&
+        chgrp "$HY2_GROUP" "$tmp" "$tmp/server.crt" "$tmp/server.key" &&
+        chmod 640 "$tmp/server.crt" "$tmp/server.key" &&
+        chmod 750 "$tmp" && mv -T "$tmp" "$dir"
+)
+
+hy2_remove_tls() {
+    local dir="$HY2_CONF_DIR/pinned"
+    hy2_tls_owned || return 0
+    rm -f -- "$dir/server.crt" "$dir/server.key" "$dir/.managed"
+    rmdir "$dir" 2>/dev/null || true
+}
+
+hy2_config_domain() {
+    jq -er --arg dir "$HY2_CONF_DIR/pinned" '
+      if .acme.type == "http" and .tls == null and (.acme.domains[0] | type == "string" and length > 0)
+      then .acme.domains[0]
+      elif .acme == null and .tls.cert == ($dir+"/server.crt") and .tls.key == ($dir+"/server.key")
+      then "" else error("unsupported HY2 TLS configuration") end' "$1"
+}
+
 hy2_candidate() {
     local dest="$1" network="$2" port="$3" domain="$4" password="$5" listen="" acme_host=""
-    hy2_validate_domain "$domain" || return 1
+    if [[ -n "$domain" ]]; then
+        hy2_validate_domain "$domain" || return 1
+    else
+        hy2_pin >/dev/null || { echo "[错误] 无法验证自签证书与私钥，保留原配置。"; return 1; }
+    fi
     [[ "$password" =~ ^[A-Za-z0-9_-]{32,128}$ ]] || return 1
     listen=$(hy2_listen "$network" "$port") || return 1
     [[ "$network" != ipv6 ]] || acme_host="::"
-    jq -n --arg listen "$listen" --arg domain "$domain" --arg password "$password" \
-        --arg acme_dir "$HY2_CONF_DIR/acme" --arg acme_host "$acme_host" \
-        '{
-          listen:$listen,
-          acme:({domains:[$domain],type:"http",dir:$acme_dir} +
-            (if $acme_host == "" then {} else {listenHost:$acme_host} end)),
-          auth:{type:"password",password:$password},
-          masquerade:{type:"proxy",proxy:{url:"https://www.wikipedia.org/",rewriteHost:true}}
-        }' > "$dest" || return 1
+    jq -R --arg listen "$listen" --arg domain "$domain" \
+        --arg dir "$HY2_CONF_DIR" --arg acme_host "$acme_host" \
+        '{listen:$listen, auth:{type:"password",password:.}} +
+         (if $domain == "" then
+            {tls:{cert:($dir+"/pinned/server.crt"),key:($dir+"/pinned/server.key")}}
+          else
+            {acme:({domains:[$domain],type:"http",dir:($dir+"/acme")} +
+              (if $acme_host == "" then {} else {listenHost:$acme_host} end)),
+             masquerade:{type:"proxy",proxy:{url:"https://www.wikipedia.org/",rewriteHost:true}}}
+          end)' <<<"$password" > "$dest" || return 1
     chmod 600 "$dest"
 }
 
@@ -187,22 +245,23 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 WantedBy=multi-user.target
 SERVICE
     service_daemon_reload || return 1
-    service_enable "$HY2_SERVICE_NAME"
 }
 
 hy2_apply() {
     local new="$1" backup="" existed=0
     hy2_managed || { echo "[错误] HY2 未由本工具箱管理。"; return 1; }
-    jq -e '.listen and .acme.domains[0] and .auth.type=="password" and .auth.password' "$new" >/dev/null || return 1
+    local domain
+    domain=$(hy2_config_domain "$new") || return 1
+    [[ -n "$domain" ]] || hy2_pin >/dev/null || return 1
+    jq -e '.listen and .auth.type=="password" and .auth.password' "$new" >/dev/null || return 1
+    chown root:"$HY2_GROUP" "$new" && chmod 640 "$new" || return 1
     if [[ -f "$HY2_CONF" ]]; then
         existed=1
         backup=$(mktemp "$HY2_CONF_DIR/.ss2022-rollback.XXXXXX") || return 1
         cp -a "$HY2_CONF" "$backup" || { rm -f "$backup"; return 1; }
     fi
-    chown root:"$HY2_GROUP" "$new" || return 1
-    chmod 640 "$new" || return 1
     mv -f "$new" "$HY2_CONF" || { rm -f "$backup"; return 1; }
-    if service_restart "$HY2_SERVICE_NAME"; then
+    if service_enable "$HY2_SERVICE_NAME" && service_restart "$HY2_SERVICE_NAME"; then
         sleep 3
         if service_is_active "$HY2_SERVICE_NAME"; then
             rm -f "$backup"
@@ -211,22 +270,36 @@ hy2_apply() {
     fi
     echo "[错误] HY2 服务启动失败，正在恢复原配置。"
     if [[ "$existed" == 1 && -f "$backup" ]]; then
-        mv -f "$backup" "$HY2_CONF"
-        service_restart "$HY2_SERVICE_NAME" >/dev/null 2>&1 || true
+        if ! mv -f "$backup" "$HY2_CONF" || ! service_restart "$HY2_SERVICE_NAME" >/dev/null 2>&1; then
+            echo "HY2_ROLLBACK=FAILED"
+            return 1
+        fi
+        echo "HY2_ROLLBACK=RESTORED"
     else
         rm -f "$HY2_CONF"
         service_disable_now "$HY2_SERVICE_NAME"
     fi
     rm -f "$backup"
-    service_log_tail "$HY2_SERVICE_NAME" 20 || true
+    echo "HY2_APPLY=FAILED"
     return 1
 }
 
 hy2_details() {
     local host="$1" port="$2" domain="$3" password="$4" name="$5" uri_host auth_enc domain_enc name_enc
     uri_host=$(format_host_for_uri "$host")
-    auth_enc=$(urlencode "$password")
-    domain_enc=$(urlencode "$domain")
+    local surge query pin
+    validate_node_name "$name" && validate_port_number "$port" && hy2_valid_host "$host" || return 1
+    if [[ -n "$domain" ]]; then
+        hy2_validate_domain "$domain" || return 1
+        domain_enc=$(urlencode "$domain")
+        surge="sni=$domain"
+        query="sni=$domain_enc"
+    else
+        pin=$(hy2_pin) || { echo "[错误] 证书过期、缺失或密钥不匹配，拒绝导出。"; return 1; }
+        surge="server-cert-fingerprint-sha256=$pin"
+        query="insecure=1&pinSHA256=$pin"
+    fi
+    auth_enc=$(jq -Rr '@uri' <<<"$password") || return 1
     name_enc=$(urlencode "$name")
     echo "════════════ Hysteria 2 (QUIC / UDP) ════════════"
     echo "节点名称 (name): $name"
@@ -234,29 +307,41 @@ hy2_details() {
     echo "地址 (address): $host"
     echo "端口 (port): $port"
     echo "传输协议 (network): QUIC / UDP"
-    echo "TLS 证书域名 (sni): $domain（证书必须由受信任 CA 签发）"
+    if [[ -n "$domain" ]]; then
+        echo "TLS 证书域名 (sni): $domain（证书必须由受信任 CA 签发）"
+    else
+        echo "自签证书 SHA-256: $pin"
+        openssl x509 -in "$HY2_CONF_DIR/pinned/server.crt" -enddate -noout
+    fi
     echo "认证密码 (password): $password"
     echo ""
     echo "【Surge iOS 5.8+ / Mac 5.4+】"
-    echo "$name = hysteria2, $host, $port, password=$password, sni=$domain"
+    echo "$name = hysteria2, $host, $port, password=$password, $surge"
     echo ""
-    echo "【HY2 URI / 通用导入】"
-    echo "hysteria2://$auth_enc@$uri_host:$port?sni=$domain_enc#$name_enc"
-    echo "[注意] 请在云防火墙放行 UDP/$port；ACME HTTP-01 需要 TCP/80 入站。"
-    echo "[注意] 不启用 skip-cert-verify / 不提供不安全证书跳过选项。"
+    if [[ -z "$domain" ]]; then
+        echo "【仅限支持 pinSHA256 的 HY2 客户端，导入后必须核对指纹】"
+        echo "[注意] 若客户端丢弃指纹，仅保留 insecure=1，请勿使用。"
+    else
+        echo "【HY2 URI / 通用导入】"
+        echo "[注意] ACME HTTP-01 需要 TCP/80 入站。"
+    fi
+    echo "hysteria2://$auth_enc@$uri_host:$port?$query#$name_enc"
+    echo "[注意] 放行公网 UDP/$port，NAT 请核对面板映射。"
     echo "[注意] 仅显示配置不代表证书签发成功或公网可连。"
 }
 
 view_hy2_config() {
-    local port password domain host name
+    local port password domain host name public
+    [[ -t 1 ]] || { echo "[提示] 请在本机交互终端查看节点。"; return 1; }
     [[ -f "$HY2_CONF" ]] && hy2_managed || { echo "HY2 未部署。"; return 0; }
     port=$(hy2_current_port) || return 1
     password=$(jq -r '.auth.password' "$HY2_CONF")
-    domain=$(jq -r '.acme.domains[0]' "$HY2_CONF")
+    domain=$(hy2_config_domain "$HY2_CONF") || return 1
     host=$(get_mode_state_field hy2 host 2>/dev/null || true)
     host=${host:-$domain}
     name=$(get_node_name hy2)
-    hy2_details "$host" "$port" "$domain" "$password" "$name"
+    public=$(get_mode_state_field hy2 public_port 2>/dev/null || true)
+    hy2_details "$host" "${public:-$port}" "$domain" "$password" "$name"
 }
 
 hy2_prompt_domain() {
@@ -271,62 +356,151 @@ hy2_prompt_domain() {
     done
 }
 
+hy2_valid_host() {
+    hy2_validate_domain "$1" && return 0
+    # Numeric literals only. Use glibc's local parser with no DNS lookup.
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ||
+        ( "$1" == *:* && "$1" =~ ^[0-9a-fA-F:.]+$ ) ]] || return 1
+    getent -s files ahosts "$1" >/dev/null 2>&1
+}
+
 hy2_prompt_host() {
     local default="$1" entered=""
-    read -rp "客户端连接地址 / IP [默认: $default]: " entered || return 1
-    entered=${entered:-$default}
-    [[ "$entered" != *[[:space:]]* && "$entered" != *","* && "$entered" != *"="* ]] || return 1
-    HY2_HOST="$entered"
+    while true; do
+        read -rp "客户端入口 IP 或主机名（NAT 填面板公网地址）[${default:-必填}]: " entered || return 1
+        entered=${entered:-$default}
+        if [[ "$entered" == \[*\] ]]; then entered=${entered:1:-1}; fi
+        if hy2_valid_host "$entered"; then
+            HY2_HOST="$entered"
+            return 0
+        fi
+        echo "[错误] 请输入单独的 IP 或主机名，不带端口。"
+    done
+}
+
+hy2_prompt_public_port() {
+    local port
+    while true; do
+        read -rp "公网 UDP 端口（NAT 外部端口，同端口直接回车）[$1]: " port || return 1
+        port=${port:-$1}
+        if [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && validate_port_number "$port"; then
+            HY2_PUBLIC_PORT="$port"
+            return 0
+        fi
+        echo "[错误] 请输入 1-65535。"
+    done
+}
+
+hy2_prompt_tls() {
+    local mode
+    echo " 1. 自签证书 + SHA-256 指纹（默认，无需域名，适合 NAT）"
+    echo " 2. 正式域名 + ACME HTTP-01（需公网 TCP/80）"
+    read -rp "TLS 证书模式 [1/2，默认 1]: " mode || return 1
+    case "${mode:-1}" in
+        1) HY2_DOMAIN="" ;;
+        2) hy2_prompt_domain ;;
+        *) echo "[错误] 无效的证书模式。"; return 1 ;;
+    esac
 }
 
 hy2_prompt_port() {
     local default="$1" port=""
     while true; do
-        read -rp "HY2 UDP 端口 [默认: $default]: " port || return 1
+        read -rp "HY2 本机 UDP 监听端口（无重映射时填分配端口）[默认: $default]: " port || return 1
         port=${port:-$default}
-        validate_port_number "$port" || { echo "[错误] 无效端口。"; continue; }
+        [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && validate_port_number "$port" || { echo "[错误] 无效端口。"; continue; }
         hy2_port_free "$port" && { HY2_PORT="$port"; return 0; }
     done
 }
 
+hy2_save_endpoint() {
+    local state
+    state=$(jq -n --arg host "$1" --arg network "$2" --arg name "$3" --arg public "$4" \
+        '{host:$host,network:$network,name:$name,public_port:$public}') || return 1
+    save_mode_state hy2 "$state" || {
+        echo "[错误] 入口信息保存失败，请从更新菜单 5 重新保存后再导出。"
+        return 1
+    }
+}
+
+# Show secrets only on the operator's terminal, never in unattended logs.
+hy2_offer_export() {
+    local answer
+    [[ -t 0 && -t 1 ]] || return 0
+    read -rp "在本机显示含密码的 Surge 配置及 URI？[Y/n]: " answer || return 0
+    [[ "${answer:-y}" =~ ^[Yy]$ ]] || return 0
+    view_hy2_config
+}
+
 deploy_hy2() {
-    local password candidate state
+    local password candidate default_host="" created=0 tool
     if [[ -f "$HY2_CONF" ]]; then
         echo "HY2 已部署，请从更新菜单修改。"; pause; return
     fi
     hy2_ownership || { pause; return; }
-    echo "HY2 第一阶段：官方 Hysteria 2 独立 systemd 服务；TLS 证书通过 Let's Encrypt HTTP-01 获取。"
-    echo "需确保域名 A/AAAA 正确、TCP/80 可用，并在云防火墙开放选定 UDP 端口。"
+    if [[ -L "$HY2_CONF_DIR" || -L "$HY2_CONF" || -L "$HY2_SERVICE" ]]; then
+        echo "[错误] 配置路径为符号链接，拒绝覆盖。"; pause; return 1
+    fi
+    for tool in jq openssl ss curl; do
+        if ! command -v "$tool" >/dev/null; then
+            echo "安装 HY2 缺少的运行依赖..."
+            pkg_update && pkg_install jq openssl iproute2 curl ca-certificates || { pause; return 1; }
+            break
+        fi
+    done
     hy2_prompt_network || return
-    hy2_prompt_domain || return
+    hy2_prompt_tls || return
     hy2_prompt_port 34443 || return
-    hy2_prompt_host "$HY2_DOMAIN" || return
+    HY2_PUBLIC_PORT="$HY2_PORT"
+    if [[ -z "$HY2_DOMAIN" ]]; then
+        hy2_prompt_public_port "$HY2_PORT" || return
+        if [[ "$HY2_NETWORK" == ipv6 ]]; then
+            default_host=$(get_global_ipv6 2>/dev/null || true)
+        else
+            default_host=$(get_inbound_ipv4 2>/dev/null || true)
+        fi
+    else
+        default_host="$HY2_DOMAIN"
+    fi
+    hy2_prompt_host "$default_host" || return
     ask_node_name hy2 || return
     password=$(openssl rand -hex 24) || { pause; return; }
     hy2_install_binary || { pause; return; }
+    if [[ -z "$HY2_DOMAIN" ]] && ! "$HY2_BIN" cert --help >/dev/null 2>&1; then
+        echo "[错误] 已安装核心缺少 cert 命令，保留原安装。"; pause; return 1
+    fi
     hy2_service_install || { pause; return; }
     candidate=$(mktemp "$HY2_CONF_DIR/.ss2022-config.XXXXXX") || { pause; return; }
-    hy2_candidate "$candidate" "$HY2_NETWORK" "$HY2_PORT" "$HY2_DOMAIN" "$password" || {
-        rm -f "$candidate"; pause; return;
-    }
-    if hy2_apply "$candidate"; then
-        state=$(jq -n --arg host "$HY2_HOST" --arg network "$HY2_NETWORK" --arg name "$NODE_NAME" \
-            '{host:$host,network:$network,name:$name}')
-        save_mode_state hy2 "$state" || true
-        echo "✔ HY2 已部署，独立于 sing-box、Xray、Snell；请执行客户端公网连接验证。"
-        hy2_details "$HY2_HOST" "$HY2_PORT" "$HY2_DOMAIN" "$password" "$NODE_NAME"
+    if [[ -z "$HY2_DOMAIN" ]]; then
+        if ! hy2_new_tls "$HY2_HOST"; then
+            rm -f "$candidate"
+            echo "[错误] 自签失败。请检查官方核心 cert 命令和 pinned 目录，未覆盖旧密钥。"
+            pause; return 1
+        fi
+        created=1
+    fi
+    if hy2_candidate "$candidate" "$HY2_NETWORK" "$HY2_PORT" "$HY2_DOMAIN" "$password" &&
+       hy2_apply "$candidate"; then
+        echo "✔ HY2 本机服务已启动，公网 UDP 和客户端认证待确认。"
+        if hy2_save_endpoint "$HY2_HOST" "$HY2_NETWORK" "$NODE_NAME" "$HY2_PUBLIC_PORT"; then
+            hy2_offer_export
+        fi
+    else
+        rm -f "$candidate"
+        if [[ "$created" == 1 && ! -e "$HY2_CONF" ]]; then hy2_remove_tls; fi
+        echo "HY2_DEPLOY=FAILED"
     fi
     pause
 }
 
 update_hy2() {
-    local choice port domain password host network name new_port new_domain new_password new_network candidate state reply
+    local choice port domain password host network name new_port new_domain new_password new_network candidate reply public new_public
     [[ -f "$HY2_CONF" && -x "$HY2_BIN" ]] && hy2_managed || {
         echo "HY2 尚未部署。"; pause; return;
     }
     while true; do
         port=$(hy2_current_port) || return 1
-        domain=$(jq -r '.acme.domains[0]' "$HY2_CONF")
+        domain=$(hy2_config_domain "$HY2_CONF") || return 1
         password=$(jq -r '.auth.password' "$HY2_CONF")
         network=$(get_mode_state_field hy2 network 2>/dev/null || true)
         network=${network:-dual}
@@ -334,27 +508,41 @@ update_hy2() {
         host=${host:-$domain}
         name=$(get_node_name hy2)
         echo "════════════ HY2 参数更新 ════════════"
-        echo "网络: $network  UDP端口: $port  TLS域名: $domain"
+        public=$(get_mode_state_field hy2 public_port 2>/dev/null || true)
+        public=${public:-$port}
+        echo "网络: $network  本机 UDP: $port  公网 UDP: $public  TLS: ${domain:-自签指纹}"
         echo " 1. 变更监听地址族"
         echo " 2. 变更 UDP 端口"
-        echo " 3. 变更 TLS 域名（重新签发证书）"
+        if [[ -n "$domain" ]]; then
+            echo " 3. 变更 TLS 域名（重新签发证书）"
+        else
+            echo " 3. 查看自签证书有效期与指纹"
+        fi
         echo " 4. 更换认证密码（旧客户端失效）"
-        echo " 5. 变更客户端连接地址（不重启服务）"
+        echo " 5. 变更客户端地址和公网 UDP 端口（不重启服务）"
         echo " 6. 修改节点名称（不重启服务）"
         echo " 7. 查看节点配置"
         echo " 0. 返回"
         read -rp "请选择 [0-7]: " choice || return
-        new_port="$port"; new_domain="$domain"; new_password="$password"; new_network="$network"
+        new_public="$public"; new_port="$port"; new_domain="$domain"; new_password="$password"; new_network="$network"
         case "$choice" in
             1) hy2_prompt_network || continue; new_network="$HY2_NETWORK" ;;
-            2) hy2_prompt_port "$port" || continue; new_port="$HY2_PORT" ;;
-            3) hy2_prompt_domain || continue; new_domain="$HY2_DOMAIN" ;;
+            2) hy2_prompt_port "$port" || continue; new_port="$HY2_PORT"
+               [[ "$public" != "$port" ]] || new_public="$new_port"
+               hy2_prompt_public_port "$new_public" || continue
+               new_public="$HY2_PUBLIC_PORT" ;;
+            3) if [[ -z "$domain" ]]; then
+                   openssl x509 -in "$HY2_CONF_DIR/pinned/server.crt" -noout -enddate -fingerprint -sha256
+                   pause; continue
+               fi
+               hy2_prompt_domain || continue; new_domain="$HY2_DOMAIN" ;;
             4) read -rp "确认更换密码？[y/N]: " reply
                [[ "$reply" =~ ^[Yy]$ ]] || continue
                new_password=$(openssl rand -hex 24) || continue ;;
             5) hy2_prompt_host "$host" || continue
-               save_mode_state hy2 "$(jq -n --arg host "$HY2_HOST" '{host:$host}')" || true
-               echo "已更新客户端地址。"; pause; continue ;;
+               hy2_prompt_public_port "$public" || continue
+               hy2_save_endpoint "$HY2_HOST" "$network" "$name" "$HY2_PUBLIC_PORT" || { pause; continue; }
+               echo "已更新客户端地址和公网端口。"; pause; continue ;;
             6) rename_node_name hy2 "Hysteria 2"; pause; continue ;;
             7) view_hy2_config; pause; continue ;;
             0) return ;;
@@ -365,9 +553,12 @@ update_hy2() {
             rm -f "$candidate"; continue;
         }
         if hy2_apply "$candidate"; then
-            state=$(jq -n --arg host "$host" --arg network "$new_network" '{host:$host,network:$network}')
-            save_mode_state hy2 "$state" || true
-            hy2_details "$host" "$new_port" "$new_domain" "$new_password" "$name"
+            if [[ -n "$domain" && "$host" == "$domain" ]]; then host="$new_domain"; fi
+            if hy2_save_endpoint "$host" "$new_network" "$name" "$new_public"; then
+                hy2_offer_export
+            fi
+        else
+            rm -f "$candidate"
         fi
         pause
     done
@@ -377,11 +568,12 @@ delete_hy2() {
     local confirm=""
     [[ -f "$HY2_CONF" ]] || { echo "HY2 未部署。"; pause; return; }
     hy2_managed || { echo "[错误] 非本工具箱服务，拒绝删除。"; pause; return; }
-    read -rp "删除 HY2 节点、服务及本项目 ACME 证书数据？[y/N]: " confirm || return
+    read -rp "删除 HY2 节点、服务及本项目证书和私钥？[y/N]: " confirm || return
     [[ "$confirm" =~ ^[Yy]$ ]] || return
-    service_disable_now "$HY2_SERVICE_NAME"
+    service_disable_now "$HY2_SERVICE_NAME" || return 1
     rm -f "$HY2_CONF" "$HY2_SERVICE"
     rm -rf "$HY2_CONF_DIR/acme"
+    hy2_remove_tls
     service_daemon_reload || true
     remove_mode_state hy2 || true
     echo "✔ HY2 节点已删除；其他协议不受影响。官方 HY2 核心保留。"
