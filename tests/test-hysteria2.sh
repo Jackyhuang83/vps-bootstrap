@@ -59,3 +59,97 @@ if grep -Eq 'skip-cert-verify=true|insecure[[:space:]]*:[[:space:]]*true' module
     echo "FAIL: unsafe TLS verification"; exit 1
 fi
 echo "PASS: HY2 ownership, IPv4/IPv6/dual JSON configs, independent service"
+
+# No VM, production files or real credentials are used in these tests.
+HY2_GROUP=$(id -gn)
+STATE_DIR="$tmp/state"
+STATE_FILE="$STATE_DIR/state.json"
+hy2_prompt_tls <<<""
+[[ -z "$HY2_DOMAIN" ]]
+hy2_prompt_tls <<<'2
+hy2.example.com'
+[[ "$HY2_DOMAIN" == hy2.example.com ]]
+hy2_prompt_host "" <<<'192.0.2.10'
+hy2_prompt_public_port 34443 <<<'50001'
+[[ "$HY2_HOST" == 192.0.2.10 && "$HY2_PUBLIC_PORT" == 50001 ]]
+for bad in '' '192.0.2.1:1234' '10.0.0.999' 'bad@host' 'a.example/?x' '::::'; do
+    if hy2_valid_host "$bad"; then exit 1; fi
+done
+ss() { echo 'UNCONN 0 0 0.0.0.0:55000 0.0.0.0:*'; }
+if hy2_port_free 55000 >/dev/null; then exit 1; fi
+hy2_port_free 55001
+# CI uses a local OpenSSL test fixture. Set HY2_TEST_CORE to exercise the
+# verified official binary and the actual QUIC client/server on loopback.
+if [[ -n "${HY2_TEST_CORE:-}" ]]; then
+    HY2_BIN="$HY2_TEST_CORE"
+    [[ "$(sha256sum "$HY2_BIN" | cut -d' ' -f1)" == "$HY2_SHA256_AMD64" ]]
+else
+    cat >"$HY2_BIN" <<'TEST_CERT'
+#!/bin/bash
+set -eu
+[[ "$1" == cert && "$2" == --host && "$4" == --cert && "$6" == --key ]]
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj /CN=localhost -days 1 -keyout "$7" -out "$5" >/dev/null 2>&1
+TEST_CERT
+    chmod 700 "$HY2_BIN"
+fi
+hy2_new_tls 127.0.0.1
+pin=$(hy2_pin)
+[[ $pin =~ ^[a-f0-9]{64}$ ]]
+[[ "$(stat -c %a "$HY2_CONF_DIR/pinned/server.key")" == 640 ]]
+[[ "$(stat -c %a "$HY2_CONF_DIR/pinned")" == 750 ]]
+if hy2_new_tls 127.0.0.1; then exit 1; fi
+[[ "$(hy2_pin)" == "$pin" ]]
+password=$(openssl rand -hex 24)
+hy2_candidate "$tmp/local.json" ipv4 34443 "" "$password"
+jq -e '.tls.cert and .tls.key and (has("acme")|not) and (has("masquerade")|not)' "$tmp/local.json" >/dev/null
+[[ -z "$(hy2_config_domain "$tmp/local.json")" ]]
+[[ "$(hy2_config_domain "$tmp/v4.json")" == hy2.example.com ]]
+hy2_save_endpoint 192.0.2.10 ipv4 test-node 50001
+[[ "$(get_mode_state_field hy2 public_port)" == 50001 ]]
+details=$(hy2_details 192.0.2.10 50001 "" "$password" test-node)
+[[ "$details" == *"hysteria2, 192.0.2.10, 50001,"*"server-cert-fingerprint-sha256=$pin"* ]]
+[[ "$details" == *"@192.0.2.10:50001?insecure=1&pinSHA256=$pin#test-node"* ]]
+[[ "$details" != *skip-cert-verify* && "$details" != *sni=* ]]
+details=$(hy2_details 2001:db8::1 50001 "" "$password" test-node)
+[[ "$details" == *"@[2001:db8::1]:50001?"* ]]
+if [[ -n "${HY2_TEST_CORE:-}" ]]; then
+    hy2_details 127.0.0.1 34443 "" "$password" test-node | grep '^hysteria2://' >"$tmp/import"
+    python3 tests/hy2-loopback.py "$HY2_BIN" "$tmp"
+fi
+(
+    # Mock only privileged operations and systemd for an isolated transaction.
+    chown() { :; }
+    service_enable() { :; }
+    service_restart() { [[ -f "$tmp/failed" ]] || { touch "$tmp/failed"; return 1; }; }
+    cp "$tmp/v4.json" "$HY2_CONF"
+    cp "$tmp/local.json" "$tmp/candidate"
+    if hy2_apply "$tmp/candidate" >"$tmp/status"; then exit 1; fi
+    grep -q 'HY2_ROLLBACK=RESTORED' "$tmp/status"
+    cmp "$tmp/v4.json" "$HY2_CONF"
+    service_is_active() { return 0; }
+    sleep() { :; }
+    pause() { :; }
+    cp "$tmp/local.json" "$tmp/candidate"
+    hy2_apply "$tmp/candidate"
+    update_hy2 <<< $'2\n34555\n\n4\ny\n5\n192.0.2.11\n50111\n0' >/dev/null
+    [[ "$(hy2_current_port)" == 34555 && "$(hy2_pin)" == "$pin" ]]
+    [[ "$(jq -r .auth.password "$HY2_CONF")" != "$password" ]]
+    [[ "$(get_mode_state_field hy2 public_port)" == 50111 ]]
+    [[ "$(get_mode_state_field hy2 host)" == 192.0.2.11 ]]
+    cp "$tmp/v4.json" "$HY2_CONF"
+    update_hy2 <<< $'4\ny\n0' >/dev/null
+    [[ "$(hy2_config_domain "$HY2_CONF")" == hy2.example.com ]]
+)
+mv "$HY2_CONF_DIR/pinned/server.key" "$tmp/saved"
+if hy2_details 192.0.2.10 50001 "" "$password" test-node >"$tmp/invalid"; then exit 1; fi
+if grep -q 'hysteria2://' "$tmp/invalid"; then exit 1; fi
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$HY2_CONF_DIR/pinned/server.key"
+if hy2_pin >/dev/null; then exit 1; fi
+hy2_remove_tls
+[[ ! -e "$HY2_CONF_DIR/pinned" ]]
+mkdir "$HY2_CONF_DIR/pinned"
+touch "$HY2_CONF_DIR/pinned/server.key"
+hy2_remove_tls
+[[ -f "$HY2_CONF_DIR/pinned/server.key" ]]
+echo 'PASS: HY2 TLS selection, pin, exports, NAT remap, update, rollback, key ownership'
