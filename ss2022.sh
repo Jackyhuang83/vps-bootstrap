@@ -3,7 +3,7 @@
 # 项目名称: vps-bootstrap / ss2022.sh
 # 用途    : VPS 代理协议、服务端分流、Realm 端口转发的一体化管理脚本
 # 快捷命令: ss2022（proxy 仅在路径未被其它程序占用时创建）
-# 当前版本: v1.9.2-dev3
+# 当前版本: v1.9.2-dev4
 # Reality SNI：TLS 基础兼容不等于 CDN 安全；可选 Xray 原生回落限速，不扫描公网。
 # Surge VLESS Reality: 支持官方 [Proxy] 文本格式（Surge iOS 6.0.0+ / Mac 6.12.0+）。
 #
@@ -732,7 +732,8 @@
 #   - Reality 回落滥用防护候选：原生均衡/严格/关闭三档，均衡随机参数、可选随机高位端口及内置验收，不改变既有节点身份或分流。
 #   - SNI 候选复用社区名单、官方 CDN 网段识别与同 ASN 优先；尚待真实 Xray 与 VPS 验收。
 # v1.9.2-dev3: HY2 本地证书、SHA-256 指纹及 NAT 公网端口导出。
-SCRIPT_VERSION="v1.9.2-dev3"
+# v1.9.2-dev4: HY2 新签默认 10 年，旧节点可确认换证并切回上一张证书。
+SCRIPT_VERSION="v1.9.2-dev4"
 # ----------------------------- 脚本自更新 --------------------------------------
 SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/ss2022.sh"
 SCRIPT_INSTALL_PATH="/usr/local/bin/ss2022"
@@ -854,7 +855,7 @@ HY2_MANAGED_MARKER="/etc/ss2022-hy2-install-managed"
 HY2_SHA256_AMD64="907ba8c9693edb104b20582681fb7dc15639d5b64a9cbb616a7b539190a86691"
 HY2_SHA256_ARM64="a68a61a84452ca250ce0368202521965ca9cc9d801a404f1dc9008ac6cf677a7"
 HY2_MODULE_URL="https://raw.githubusercontent.com/Jackyhuang83/vps-bootstrap/main/modules/hysteria2.sh"
-HY2_MODULE_SHA256="d2f28307ac7f4412912f2efd8c2c753c54ac36a0e6ac7c22b5cfbb0f760065fd"
+HY2_MODULE_SHA256="1eaf265e28baeb6f8562da52d074202929bac5f34c8948da12bafa948a1a42d8"
 # ----------------------------- DDNS-go 官方独立服务 ----------------------------
 DDNS_GO_BIN="/usr/local/lib/vps-bootstrap-ddns/ddns-go"
 DDNS_GO_DIR="/etc/ss2022-ddns-go"
@@ -9709,11 +9710,14 @@ full_uninstall() {
     if [[ $hy2_managed_flag -eq 1 ]]; then
         rm -f "$HY2_CONF" "$HY2_BIN" "$HY2_SERVICE" "$HY2_MANAGED_MARKER" "$HY2_CONF_DIR"/.ss2022-*
         rm -rf "$HY2_CONF_DIR/acme"
-        if [[ ! -L "$HY2_CONF_DIR" && ! -L "$HY2_CONF_DIR/pinned" && -f "$HY2_CONF_DIR/pinned/.managed" &&
-              ! -L "$HY2_CONF_DIR/pinned/.managed" ]]; then
-            rm -f "$HY2_CONF_DIR/pinned"/{server.crt,server.key,.managed}
-            rmdir "$HY2_CONF_DIR/pinned" 2>/dev/null || true
-        fi
+        local hy2_slot
+        for hy2_slot in "$HY2_CONF_DIR/pinned" "$HY2_CONF_DIR/pinned-alt"; do
+            if [[ ! -L "$HY2_CONF_DIR" && ! -L "$hy2_slot" && -f "$hy2_slot/.managed" &&
+                  ! -L "$hy2_slot/.managed" ]]; then
+                rm -f "$hy2_slot"/{server.crt,server.key,.managed}
+                rmdir "$hy2_slot" 2>/dev/null || true
+            fi
+        done
         if [[ -f "$HY2_DIR_MARKER" ]]; then
             rmdir "$HY2_CONF_DIR" 2>/dev/null || true
             rm -f "$HY2_DIR_MARKER"

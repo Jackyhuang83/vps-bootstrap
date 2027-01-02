@@ -79,14 +79,25 @@ hy2_port_free() {
 
 # A nonempty domain selects the existing ACME path. Local TLS uses only
 # this project's dedicated directory. Never silently replace a pinned key.
+hy2_tls_dir() {
+    local file="${1:-$HY2_CONF}"
+    if [[ ! -e "$file" ]]; then printf '%s' "$HY2_CONF_DIR/pinned"; return; fi
+    jq -er --arg base "$HY2_CONF_DIR" '
+        select(.acme == null) | .tls as $tls |
+        ($base+"/pinned", $base+"/pinned-alt") |
+        select($tls.cert == (. + "/server.crt") and $tls.key == (. + "/server.key"))' "$file"
+}
+
 hy2_tls_owned() {
-    local dir="$HY2_CONF_DIR/pinned"
-    [[ ! -L "$HY2_CONF_DIR" && -d "$dir" && ! -L "$dir" && -f "$dir/.managed" && ! -L "$dir/.managed" ]]
+    local dir="$1"
+    [[ ( "$dir" == "$HY2_CONF_DIR/pinned" || "$dir" == "$HY2_CONF_DIR/pinned-alt" ) &&
+       ! -L "$HY2_CONF_DIR" && -d "$dir" && ! -L "$dir" && -f "$dir/.managed" && ! -L "$dir/.managed" ]]
 }
 
 hy2_pin() {
-    local dir="$HY2_CONF_DIR/pinned" fp cert_pub key_pub
-    hy2_tls_owned || return 1
+    local dir="${1:-}" fp cert_pub key_pub
+    [[ -n "$dir" ]] || dir=$(hy2_tls_dir) || return 1
+    hy2_tls_owned "$dir" || return 1
     [[ -f "$dir/server.crt" && ! -L "$dir/server.crt" &&
        -f "$dir/server.key" && ! -L "$dir/server.key" ]] || return 1
     openssl x509 -in "$dir/server.crt" -checkend 0 -noout >/dev/null 2>&1 || return 1
@@ -100,51 +111,81 @@ hy2_pin() {
     printf '%s' "${fp,,}"
 }
 
+# Use UTC calendar years rather than a fixed 3650 days. GNU date normalises
+# Feb 29 to Mar 1 when the tenth year has no Feb 29, so clamp to Feb 28.
+hy2_valid_seconds() {
+    local day="$1" end start target
+    end=$(date -u -d "$day +10 years" +%F) || return 1
+    if [[ "$day" == *-02-29 && "$end" == *-03-01 ]]; then end="${end%%-*}-02-28"; fi
+    start=$(date -u -d "$day" +%s) && target=$(date -u -d "$end" +%s) || return 1
+    printf '%s' "$((target - start))"
+}
+
+hy2_remove_slot() {
+    local dir="$1"
+    hy2_tls_owned "$dir" || return 1
+    rm -f -- "$dir/server.crt" "$dir/server.key" "$dir/.managed" && rmdir "$dir"
+}
+
 hy2_new_tls() (
     umask 077
-    local dir="$HY2_CONF_DIR/pinned" tmp
+    local dir="${2:-$HY2_CONF_DIR/pinned}" tmp duration
     hy2_managed && [[ -d "$HY2_CONF_DIR" && ! -L "$HY2_CONF_DIR" &&
-        ! -e "$dir" && ! -L "$dir" ]] || return 1
+        ( "$dir" == "$HY2_CONF_DIR/pinned" || "$dir" == "$HY2_CONF_DIR/pinned-alt" ) &&
+        ! -L "$dir" ]] || return 1
+    if [[ -e "$dir" ]]; then
+        [[ "${3:-}" == replace-standby ]] && hy2_tls_owned "$dir" || return 1
+    fi
+    duration=$(hy2_valid_seconds "$(date -u +%F)") || return 1
     tmp=$(mktemp -d "$HY2_CONF_DIR/.hy2-cert.XXXXXX") || return 1
     trap 'rm -rf -- "$tmp"' EXIT
     "$HY2_BIN" cert --host "$1" --cert "$tmp/server.crt" --key "$tmp/server.key" \
-        --disable-update-check >/dev/null 2>&1 || return 1
+        --valid-for "${duration}s" --disable-update-check >/dev/null 2>&1 || return 1
+    openssl x509 -in "$tmp/server.crt" -noout -checkend "$((duration - 300))" >/dev/null 2>&1 || return 1
     touch "$tmp/.managed" &&
         chgrp "$HY2_GROUP" "$tmp" "$tmp/server.crt" "$tmp/server.key" &&
         chmod 640 "$tmp/server.crt" "$tmp/server.key" &&
-        chmod 750 "$tmp" && mv -T "$tmp" "$dir"
+        chmod 750 "$tmp" || return 1
+    if [[ -e "$dir" ]]; then
+        [[ "${3:-}" == replace-standby ]] || return 1
+        local active
+        active=$(hy2_tls_dir) && [[ "$dir" != "$active" ]] && hy2_remove_slot "$dir" || return 1
+    fi
+    mv -T "$tmp" "$dir"
 )
 
 hy2_remove_tls() {
-    local dir="$HY2_CONF_DIR/pinned"
-    hy2_tls_owned || return 0
-    rm -f -- "$dir/server.crt" "$dir/server.key" "$dir/.managed"
-    rmdir "$dir" 2>/dev/null || true
+    local dir
+    for dir in "$HY2_CONF_DIR/pinned" "$HY2_CONF_DIR/pinned-alt"; do
+        hy2_remove_slot "$dir" || true
+    done
 }
 
 hy2_config_domain() {
-    jq -er --arg dir "$HY2_CONF_DIR/pinned" '
-      if .acme.type == "http" and .tls == null and (.acme.domains[0] | type == "string" and length > 0)
-      then .acme.domains[0]
-      elif .acme == null and .tls.cert == ($dir+"/server.crt") and .tls.key == ($dir+"/server.key")
-      then "" else error("unsupported HY2 TLS configuration") end' "$1"
+    if hy2_tls_dir "$1" >/dev/null; then
+        printf '%s' ""
+    else
+        jq -er 'select(.acme.type == "http" and .tls == null) |
+            .acme.domains[0] | select(type == "string" and length > 0)' "$1"
+    fi
 }
 
 hy2_candidate() {
-    local dest="$1" network="$2" port="$3" domain="$4" password="$5" listen="" acme_host=""
+    local dest="$1" network="$2" port="$3" domain="$4" password="$5" listen="" acme_host="" tls_dir=""
     if [[ -n "$domain" ]]; then
         hy2_validate_domain "$domain" || return 1
     else
-        hy2_pin >/dev/null || { echo "[错误] 无法验证自签证书与私钥，保留原配置。"; return 1; }
+        tls_dir=$(hy2_tls_dir) || return 1
+        hy2_pin "$tls_dir" >/dev/null || { echo "[错误] 无法验证自签证书与私钥，保留原配置。"; return 1; }
     fi
     [[ "$password" =~ ^[A-Za-z0-9_-]{32,128}$ ]] || return 1
     listen=$(hy2_listen "$network" "$port") || return 1
     [[ "$network" != ipv6 ]] || acme_host="::"
     jq -R --arg listen "$listen" --arg domain "$domain" \
-        --arg dir "$HY2_CONF_DIR" --arg acme_host "$acme_host" \
+        --arg dir "$HY2_CONF_DIR" --arg tls "$tls_dir" --arg acme_host "$acme_host" \
         '{listen:$listen, auth:{type:"password",password:.}} +
          (if $domain == "" then
-            {tls:{cert:($dir+"/pinned/server.crt"),key:($dir+"/pinned/server.key")}}
+            {tls:{cert:($tls+"/server.crt"),key:($tls+"/server.key")}}
           else
             {acme:({domains:[$domain],type:"http",dir:($dir+"/acme")} +
               (if $acme_host == "" then {} else {listenHost:$acme_host} end)),
@@ -252,7 +293,10 @@ hy2_apply() {
     hy2_managed || { echo "[错误] HY2 未由本工具箱管理。"; return 1; }
     local domain
     domain=$(hy2_config_domain "$new") || return 1
-    [[ -n "$domain" ]] || hy2_pin >/dev/null || return 1
+    if [[ -z "$domain" ]]; then
+        local tls_dir
+        tls_dir=$(hy2_tls_dir "$new") && hy2_pin "$tls_dir" >/dev/null || return 1
+    fi
     jq -e '.listen and .auth.type=="password" and .auth.password' "$new" >/dev/null || return 1
     chown root:"$HY2_GROUP" "$new" && chmod 640 "$new" || return 1
     if [[ -f "$HY2_CONF" ]]; then
@@ -311,7 +355,7 @@ hy2_details() {
         echo "TLS 证书域名 (sni): $domain（证书必须由受信任 CA 签发）"
     else
         echo "自签证书 SHA-256: $pin"
-        openssl x509 -in "$HY2_CONF_DIR/pinned/server.crt" -enddate -noout
+        openssl x509 -in "$(hy2_tls_dir)/server.crt" -enddate -noout
     fi
     echo "认证密码 (password): $password"
     echo ""
@@ -393,7 +437,7 @@ hy2_prompt_public_port() {
 
 hy2_prompt_tls() {
     local mode
-    echo " 1. 自签证书 + SHA-256 指纹（默认，无需域名，适合 NAT）"
+    echo " 1. 10 年自签证书 + SHA-256 指纹（默认，无需域名，适合 NAT）"
     echo " 2. 正式域名 + ACME HTTP-01（需公网 TCP/80）"
     read -rp "TLS 证书模式 [1/2，默认 1]: " mode || return 1
     case "${mode:-1}" in
@@ -493,6 +537,56 @@ deploy_hy2() {
     pause
 }
 
+# Switch both files together by committing only the TLS paths through
+# hy2_apply. The active pair stays in place for recovery.
+hy2_switch_tls() (
+    umask 077
+    local action="$1" current next host reply candidate
+    hy2_managed && [[ -f "$HY2_CONF" && ! -L "$HY2_CONF" && ! -L "$HY2_CONF_DIR" ]] || return 1
+    exec 8<"$HY2_CONF_DIR" || return 1
+    flock -n 8 || { echo "HY2_TLS=BUSY"; return 1; }
+    current=$(hy2_tls_dir) && hy2_tls_owned "$current" || {
+        echo "HY2_TLS=NOT_MANAGED_SELF_SIGNED"; return 1;
+    }
+    next="$HY2_CONF_DIR/pinned-alt"
+    [[ "$current" != "$next" ]] || next="$HY2_CONF_DIR/pinned"
+    case "$action" in
+        renew)
+            host=$(get_mode_state_field hy2 host) && hy2_valid_host "$host" || {
+                echo "[错误] 请先在更新菜单 5 确认入口地址。"; return 1;
+            }
+            if openssl x509 -in "$current/server.crt" -noout -checkend 284083200 >/dev/null 2>&1 &&
+               hy2_pin "$current" >/dev/null; then
+                echo "HY2_TLS=ALREADY_LONG_VALIDITY（剩余至少 9 年，保留现有指纹）"
+                return 0
+            fi
+            echo "签发 10 年自签证书。当前证书将保留供恢复，更早的备份将被替换。"
+            ;;
+        restore)
+            hy2_pin "$next" >/dev/null || { echo "HY2_TLS=NO_VALID_BACKUP"; return 1; }
+            echo "切回上一次的证书及指纹。"
+            openssl x509 -in "$next/server.crt" -noout -enddate || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    echo "仅重启 HY2，连接会短暂中断。客户端必须同步更新指纹，密码与端口不变。"
+    read -rp "确认切换证书？[y/N]: " reply || return 1
+    [[ "$reply" =~ ^[Yy]$ ]] || { echo "HY2_TLS=CANCELLED"; return 0; }
+    if [[ "$action" == renew ]]; then
+        hy2_new_tls "$host" "$next" replace-standby || { echo "HY2_TLS=GENERATION_FAILED"; return 1; }
+    fi
+    hy2_pin "$next" >/dev/null || { echo "HY2_TLS=INVALID_PAIR"; return 1; }
+    candidate=$(mktemp "$HY2_CONF_DIR/.ss2022-config.XXXXXX") || return 1
+    trap 'rm -f -- "$candidate"' EXIT
+    jq --arg dir "$next" '.tls.cert=($dir+"/server.crt") | .tls.key=($dir+"/server.key")' \
+        "$HY2_CONF" >"$candidate" || return 1
+    hy2_apply "$candidate" || return 1
+    echo "HY2_TLS=SWITCHED"
+    openssl x509 -in "$next/server.crt" -enddate -noout
+    echo "请更新客户端指纹，或用更新菜单 9 切回上一张有效证书。"
+    hy2_offer_export
+)
+
 update_hy2() {
     local choice port domain password host network name new_port new_domain new_password new_network candidate reply public new_public
     [[ -f "$HY2_CONF" && -x "$HY2_BIN" ]] && hy2_managed || {
@@ -522,8 +616,12 @@ update_hy2() {
         echo " 5. 变更客户端地址和公网 UDP 端口（不重启服务）"
         echo " 6. 修改节点名称（不重启服务）"
         echo " 7. 查看节点配置"
+        if [[ -z "$domain" ]]; then
+            echo " 8. 换成 10 年自签证书（指纹会改变）"
+            echo " 9. 切回上一张自签证书"
+        fi
         echo " 0. 返回"
-        read -rp "请选择 [0-7]: " choice || return
+        read -rp "请选择: " choice || return
         new_public="$public"; new_port="$port"; new_domain="$domain"; new_password="$password"; new_network="$network"
         case "$choice" in
             1) hy2_prompt_network || continue; new_network="$HY2_NETWORK" ;;
@@ -532,7 +630,7 @@ update_hy2() {
                hy2_prompt_public_port "$new_public" || continue
                new_public="$HY2_PUBLIC_PORT" ;;
             3) if [[ -z "$domain" ]]; then
-                   openssl x509 -in "$HY2_CONF_DIR/pinned/server.crt" -noout -enddate -fingerprint -sha256
+                   openssl x509 -in "$(hy2_tls_dir)/server.crt" -noout -enddate -fingerprint -sha256
                    pause; continue
                fi
                hy2_prompt_domain || continue; new_domain="$HY2_DOMAIN" ;;
@@ -545,6 +643,10 @@ update_hy2() {
                echo "已更新客户端地址和公网端口。"; pause; continue ;;
             6) rename_node_name hy2 "Hysteria 2"; pause; continue ;;
             7) view_hy2_config; pause; continue ;;
+            8|9) [[ -z "$domain" ]] || continue
+                 if [[ "$choice" == 8 ]]; then hy2_switch_tls renew || echo "HY2_TLS=FAILED"
+                 else hy2_switch_tls restore || echo "HY2_TLS=FAILED"; fi
+                 pause; continue ;;
             0) return ;;
             *) continue ;;
         esac

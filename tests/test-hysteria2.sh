@@ -87,13 +87,22 @@ else
     cat >"$HY2_BIN" <<'TEST_CERT'
 #!/bin/bash
 set -eu
-[[ "$1" == cert && "$2" == --host && "$4" == --cert && "$6" == --key ]]
+[[ "$1" == cert && "$2" == --host && "$4" == --cert && "$6" == --key && "$8" == --valid-for ]]
+[[ "$9" =~ ^[0-9]+s$ ]]
+days=$(( ${9%s} / 86400 ))
+((days >= 3651 && days <= 3653))
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -subj /CN=localhost -days 1 -keyout "$7" -out "$5" >/dev/null 2>&1
+    -subj /CN=localhost -days "$days" -keyout "$7" -out "$5" >/dev/null 2>&1
 TEST_CERT
     chmod 700 "$HY2_BIN"
 fi
+[[ "$(hy2_valid_seconds 2027-01-02)" == "$((3653*86400))" ]]
+[[ "$(hy2_valid_seconds 2028-02-29)" == "$((3652*86400))" ]]
 hy2_new_tls 127.0.0.1
+expected=$(hy2_valid_seconds "$(date -u +%F)")
+end=$(openssl x509 -in "$HY2_CONF_DIR/pinned/server.crt" -enddate -noout)
+actual=$(( $(date -ud "${end#*=}" +%s) - $(date -u +%s) ))
+(( actual >= expected-120 && actual <= expected+120 ))
 pin=$(hy2_pin)
 [[ $pin =~ ^[a-f0-9]{64}$ ]]
 [[ "$(stat -c %a "$HY2_CONF_DIR/pinned/server.key")" == 640 ]]
@@ -141,13 +150,74 @@ fi
     update_hy2 <<< $'4\ny\n0' >/dev/null
     [[ "$(hy2_config_domain "$HY2_CONF")" == hy2.example.com ]]
 )
+(
+    # Start with a one-year dev3 pair. No external network or systemd calls.
+    chown() { :; }
+    service_enable() { :; }
+    service_restart() { :; }
+    service_is_active() { :; }
+    sleep() { :; }
+    pause() { :; }
+    hy2_offer_export() { :; }
+    cp "$tmp/local.json" "$HY2_CONF"
+    jq '.extraTestField="preserve"' "$HY2_CONF" >"$tmp/before"
+    cp "$tmp/before" "$HY2_CONF"
+    cp "$STATE_FILE" "$tmp/state-before"
+    original="$HY2_CONF_DIR/pinned"
+    alt="$HY2_CONF_DIR/pinned-alt"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj /CN=localhost -days 365 -keyout "$original/server.key" -out "$original/server.crt" 2>/dev/null
+    old=$(hy2_pin)
+    hy2_switch_tls renew <<<n >"$tmp/decision"
+    grep -q 'CANCELLED' "$tmp/decision"
+    [[ ! -e "$alt" && "$(hy2_pin)" == "$old" ]]
+    if HY2_BIN=/bin/false hy2_switch_tls renew <<<y >/dev/null; then exit 1; fi
+    [[ ! -e "$alt" && "$(hy2_pin)" == "$old" ]]
+    ln -s "$original" "$alt"
+    if hy2_switch_tls renew <<<y >/dev/null; then exit 1; fi
+    unlink "$alt"
+    cmp "$tmp/before" "$HY2_CONF"
+    service_restart() { [[ -e "$tmp/tried" ]] || { touch "$tmp/tried"; return 1; }; }
+    if hy2_switch_tls renew <<<y >"$tmp/failure"; then exit 1; fi
+    grep -q 'HY2_ROLLBACK=RESTORED' "$tmp/failure"
+    cmp "$tmp/before" "$HY2_CONF"
+    [[ "$(hy2_pin)" == "$old" ]]
+    update_hy2 <<< $'8\ny\n0' >"$tmp/switched"
+    grep -q 'HY2_TLS=SWITCHED' "$tmp/switched"
+    [[ "$(hy2_tls_dir)" == "$alt" && "$(hy2_pin "$original")" == "$old" ]]
+    fresh=$(hy2_pin)
+    [[ "$old" != "$fresh" ]]
+    cmp <(jq -S 'del(.tls.cert,.tls.key)' "$tmp/before") <(jq -S 'del(.tls.cert,.tls.key)' "$HY2_CONF")
+    cmp "$STATE_FILE" "$tmp/state-before"
+    details=$(hy2_details 192.0.2.10 50001 "" "$password" test-node)
+    [[ "$details" == *"server-cert-fingerprint-sha256=$fresh"* && "$details" != *"$old"* ]]
+    if [[ -n "${HY2_TEST_CORE:-}" ]]; then
+        cp "$HY2_CONF" "$tmp/local.json"
+        hy2_details 127.0.0.1 34443 "" "$password" test-node | grep '^hysteria2://' >"$tmp/import"
+        printf '%s' "$old" >"$tmp/old-pin"
+        python3 tests/hy2-loopback.py "$HY2_BIN" "$tmp"
+    fi
+    hy2_switch_tls renew </dev/null >"$tmp/idempotent"
+    grep -q ALREADY_LONG_VALIDITY "$tmp/idempotent"
+    [[ "$(hy2_pin)" == "$fresh" ]]
+    hy2_candidate "$tmp/changed" ipv4 41001 "" "$password"
+    [[ "$(hy2_tls_dir "$tmp/changed")" == "$alt" ]]
+    update_hy2 <<< $'9\ny\n0' >"$tmp/reverted"
+    [[ "$(hy2_pin)" == "$old" && "$(hy2_tls_dir)" == "$original" ]]
+    jq -e '.extraTestField=="preserve"' "$HY2_CONF" >/dev/null
+    cp "$tmp/v4.json" "$HY2_CONF"
+    if hy2_switch_tls renew <<<y >/dev/null; then exit 1; fi
+    cmp "$tmp/v4.json" "$HY2_CONF"
+    rm "$HY2_CONF"
+)
+echo 'PASS: calendar duration, confirm/cancel, reissue, pin continuity, preserved settings, ACME isolation and rollback'
 mv "$HY2_CONF_DIR/pinned/server.key" "$tmp/saved"
 if hy2_details 192.0.2.10 50001 "" "$password" test-node >"$tmp/invalid"; then exit 1; fi
 if grep -q 'hysteria2://' "$tmp/invalid"; then exit 1; fi
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$HY2_CONF_DIR/pinned/server.key"
 if hy2_pin >/dev/null; then exit 1; fi
 hy2_remove_tls
-[[ ! -e "$HY2_CONF_DIR/pinned" ]]
+[[ ! -e "$HY2_CONF_DIR/pinned" && ! -e "$HY2_CONF_DIR/pinned-alt" ]]
 mkdir "$HY2_CONF_DIR/pinned"
 touch "$HY2_CONF_DIR/pinned/server.key"
 hy2_remove_tls
