@@ -1,5 +1,20 @@
 # HY2 无域名与 NAT 交接记录
 
+## v1.9.2-dev4 自签证书期限与切换
+
+基准 main @ 35c7ef14a5c58f17e38cf5e6d8d78bfccb984c65。开发分支 feature/hy2-ten-year。单个 PR 权重 100%，复用现有服务、配置回滚与指纹导出。稳定版不变。
+
+|阶段|权重|依赖|验收|
+|---|---|---|---|
+|P0|10%|dev3|核对官方 Hysteria 2.13.0 app/cmd/cert.go、cert 测试与发布包，确认 --valid-for 接受秒数|
+|P1|40%|P0|按 UTC 日历签发 10 年证书，显式换证与恢复，保留原节点参数和 ACME|
+|P2|30%|P1|离线测试、真实内核回环、异常恢复、全仓回归与安全扫描|
+|P3|20%|P2|GitHub CI 10 个百分点，开发主线合并及入口核验 5 个百分点，VPS 换证和 Surge 实连 5 个百分点|
+
+候选提交前 P0/P1/P2 各 100%，P3 0%，整体 80%。功能验证覆盖一年证书迁移、闰日、重复运行、取消、重启失败回退、切回旧证书、ACME 隔离、真实 QUIC/SOCKS5 回环及旧指纹拒绝。沙盒模拟 systemd，未操作用户 VPS。后续状态及一键入口记录在对应 PR。须在独立 SSH 下确认换证，核对 notAfter，并使用新指纹在 Surge 实连。实机未验收前不发布稳定版。
+
+## v1.9.2-dev3 历史记录
+
 基准为 main @ 27ad3f2eedc26474e86597ea952479f3ae5cf098，开发分支为 feature/hy2-nat-pinned，候选版本为 v1.9.2-dev3。稳定版 v1.9.1 不变。仅 1 个 PR，覆盖全部变更，权重 100%。每阶段沿用同一 PR。
 
 | 阶段 | 新 PR | 权重 | 依赖 | 验收 | 提交前进度 |
@@ -15,7 +30,7 @@
 
 - HyNetworks/hysteria app/v2.13.0 的 app/cmd/cert.go、server.go、client.go 支持 IP SAN、本地 TLS、客户端固定叶证书 SHA-256。核对官方 TLS 与 URI 规范、上游 issue #1427 和 PR #1589、社区 seagullz4/hysteria2 issue #57。直接调用官方 cert，保留核心版本和下载哈希。没有引入第三方部署器。
 - Surge 手册 Hysteria 2 与 TLS Parameters 支持 IP 和 server-cert-fingerprint-sha256。官方客户端 URI 依赖 pinSHA256 校验，不能用于忽略该参数的客户端。不得只关闭证书校验。
-- 仅本地自签模式省略外部 masquerade。原有 ACME 配置继续使用 HTTP-01。自签证书与私钥保存在专用目录，默认有效期一年，参数更新沿用证书。不会静默轮换。换证需要重新分发客户端配置。
+- 仅本地自签模式省略外部 masquerade。原有 ACME 配置继续使用 HTTP-01。自签证书与私钥保存在专用目录，dev3 默认有效期一年，参数更新沿用证书。不会静默轮换。换证需要重新分发客户端配置。
 
 ## 可复现验证与剩余工作
 

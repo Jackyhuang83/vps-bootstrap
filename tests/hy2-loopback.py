@@ -74,7 +74,9 @@ with running("server", server) as srv, http.server.HTTPServer(("127.0.0.1", 0), 
         if reply != b"hy2-test-ok":
             raise RuntimeError("unexpected loopback response")
     httpd.shutdown()
-    client["server"] = uri.split("pinSHA256=")[0] + "pinSHA256=" + ("0" * 64)
+    previous = root / "old-pin"
+    rejected = previous.read_text() if previous.exists() else "0" * 64
+    client["server"] = uri.split("pinSHA256=")[0] + "pinSHA256=" + rejected
     with running("client", client) as cli:
         wait_for(cli, "client", b"no certificate matches the pinned hash")
         if cli.wait(timeout=5) == 0:
